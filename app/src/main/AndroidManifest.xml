@@ -9,6 +9,25 @@
         android:roundIcon="@drawable/pe_icon"
         android:supportsRtl="true"
         android:theme="@style/Theme.PushEngage">
+        <!-- Who opens a tapped notification's link: true (default) = the SDK, false = the app,
+             from its notification open handler. Set with -PpeAutoHandleDeeplinkUrl. -->
+        <meta-data
+            android:name="com.pushengage.auto_handle_deeplink_url"
+            android:value="${peAutoHandleDeeplinkUrl}" />
+        <activity
+            android:name=".NotificationTapsActivity"
+            android:exported="false" />
+        <activity
+            android:name=".NotificationTargetActivity"
+            android:exported="false" />
+        <activity
+            android:name=".BannerInsetsDemoActivity"
+            android:exported="false"
+            android:theme="@style/Theme.PushEngage.NoActionBar" />
+        <activity
+            android:name=".BannerInsetsPlainActivity"
+            android:exported="false"
+            android:theme="@style/Theme.PushEngage.NoActionBar" />
         <activity
             android:name=".TriggerCampaign.AddAlertActivity"
             android:windowSoftInputMode="adjustNothing"

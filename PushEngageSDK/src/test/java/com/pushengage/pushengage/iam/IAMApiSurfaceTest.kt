@@ -30,6 +30,11 @@ class IAMApiSurfaceTest {
      */
     private val deliberatelyPublic = setOf(
         "com.pushengage.pushengage.iam.action.IAMCustomActionHandler",
+        // PushEngage.setIAMInsetsProvider and the types it hands the app.
+        "com.pushengage.pushengage.iam.PEIAMInsetsProvider",
+        "com.pushengage.pushengage.iam.PEIAMMessageInfo",
+        "com.pushengage.pushengage.iam.PEIAMInsets",
+        "com.pushengage.pushengage.iam.PEIAMPosition",
         "com.pushengage.pushengage.iam.util.IAMConfigurationManager"
     )
 

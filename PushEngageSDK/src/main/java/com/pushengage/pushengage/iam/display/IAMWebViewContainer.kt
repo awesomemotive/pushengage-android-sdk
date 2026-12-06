@@ -48,6 +48,21 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
     private var statusBarHeight: Int = 0
     private var navigationBarHeight: Int = 0
 
+    // The app's extra banner space (PushEngage.setIAMInsetsProvider), in px. Asked once
+    // per display pass and again after a configuration change; not on every layout, so a bar
+    // that hides or appears mid-display does not move the banner. The space is added to the
+    // banner's own-edge margin, and the far-side margin limits a WRAP_CONTENT banner's height,
+    // so a large inset shrinks a tall banner (it scrolls) instead of pushing it off screen.
+    private var messageId: String? = null
+    private var bannerExtraInsetPx: Int = 0
+    private var bannerExtraInsetResolved = false
+    // Set by a configuration change: the screen is about to be laid out again for the new
+    // orientation, so the provider is asked after that layout rather than against the old one.
+    private var bannerInsetWaitForNextLayout = false
+    // The content view and listener waiting for a layout before asking the provider.
+    private var bannerInsetWaitView: View? = null
+    private var bannerInsetWaitListener: ViewTreeObserver.OnPreDrawListener? = null
+
     companion object {
         /**
          * Whether to switch on WebView remote debugging. The switch is PROCESS-GLOBAL:
@@ -675,6 +690,7 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
     }
 
     fun cleanup() {
+        cancelBannerInsetWait()
         clearMessageStorage()
         webView?.apply {
             stopLoading()
@@ -705,6 +721,7 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
      */
     fun updateLayout(position: IAMPosition, height: Int) {
         currentPosition = position
+        resolveBannerExtraInset(position)
         
         // Store the height if provided (for reference, but we'll use WRAP_CONTENT)
         if (height > 0) {
@@ -903,7 +920,12 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
         
         // Save current scroll position
         lastSavedScrollPosition = webView?.scrollY ?: 0
-        
+
+        // Ask the app's insets provider again, once the screen is laid out for the new
+        // configuration: its bars can differ in the new orientation.
+        bannerExtraInsetResolved = false
+        bannerInsetWaitForNextLayout = true
+
         // Update layout for new configuration
         currentPosition?.let { position ->
             updateLayout(position, contentHeight)
@@ -964,7 +986,7 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
             ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            topMargin = statusBarOverlapPx() + margin
+            topMargin = statusBarOverlapPx() + margin + bannerExtraInsetPx
             bottomMargin = navigationBarOverlapPx() + margin
             leftMargin = margin
             rightMargin = margin
@@ -980,7 +1002,7 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
         ).apply {
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             topMargin = statusBarOverlapPx() + margin
-            bottomMargin = navigationBarOverlapPx() + margin
+            bottomMargin = navigationBarOverlapPx() + margin + bannerExtraInsetPx
             leftMargin = margin
             rightMargin = margin
         }
@@ -1117,14 +1139,14 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
             // bar, so adding the inset would double it; in an edge-to-edge host
             // (Android 15+ at targetSdk 35+, Flutter) it is the full bar height.
             IAMPosition.TOP -> {
-                val top = statusBarOverlapPx() + dpToPx(16)
+                val top = statusBarOverlapPx() + dpToPx(16) + bannerExtraInsetPx
                 if (lp.topMargin != top) {
                     lp.topMargin = top
                     wv.layoutParams = lp
                 }
             }
             IAMPosition.BOTTOM -> {
-                val bottom = navigationBarOverlapPx() + dpToPx(16)
+                val bottom = navigationBarOverlapPx() + dpToPx(16) + bannerExtraInsetPx
                 if (lp.bottomMargin != bottom) {
                     lp.bottomMargin = bottom
                     wv.layoutParams = lp
@@ -1141,6 +1163,88 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
             }
             else -> {}
         }
+    }
+
+    /**
+     * Tells the container which campaign it is about to lay out, for the app's insets provider,
+     * and makes the next layout ask the provider. Called on every display pass, including the
+     * re-display into a new activity.
+     */
+    fun setMessageContext(messageId: String?) {
+        this.messageId = messageId
+        bannerExtraInsetResolved = false
+        bannerInsetWaitForNextLayout = false
+    }
+
+    /**
+     * Asks the app's insets provider for this display pass, if it hasn't been asked yet. When the
+     * activity's content isn't laid out yet (a re-display into an activity recreated by a
+     * rotation) or is about to be laid out again (a configuration change), the provider is asked
+     * just before the next frame instead, so it can measure the app's bars at their real size.
+     * If the answer changes the banner's margin, that frame is skipped and re-laid out, so the
+     * banner never shows in the wrong place first.
+     */
+    private fun resolveBannerExtraInset(position: IAMPosition) {
+        if (bannerExtraInsetResolved) return
+        val content = (context as? android.app.Activity)?.findViewById<View>(android.R.id.content)
+        val isBanner = position == IAMPosition.TOP || position == IAMPosition.BOTTOM
+        if (content != null && isBanner && IAMBannerInsets.provider != null &&
+                (bannerInsetWaitForNextLayout || !isLaidOutWithSize(content))) {
+            waitForLayoutThenResolveBannerInset(content)
+            return
+        }
+        cancelBannerInsetWait()
+        bannerExtraInsetPx = resolveBannerExtraInsetPx(position)
+        bannerExtraInsetResolved = true
+    }
+
+    private fun resolveBannerExtraInsetPx(position: IAMPosition): Int =
+        IAMBannerInsets.resolvePx(position, messageId, context as? android.app.Activity,
+                resources.displayMetrics.density, availableHeightPx())
+
+    private fun isLaidOutWithSize(view: View) = ViewCompat.isLaidOut(view) && view.height > 0
+
+    private fun waitForLayoutThenResolveBannerInset(content: View) {
+        if (bannerInsetWaitView === content && bannerInsetWaitListener != null) return
+        cancelBannerInsetWait()
+        val listener = object : ViewTreeObserver.OnPreDrawListener {
+            override fun onPreDraw(): Boolean {
+                cancelBannerInsetWait()
+                val position = currentPosition ?: return true
+                if (bannerExtraInsetResolved) return true
+                if (!isLaidOutWithSize(content)) {
+                    waitForLayoutThenResolveBannerInset(content)
+                    return true
+                }
+                bannerInsetWaitForNextLayout = false
+                val before = bannerExtraInsetPx
+                bannerExtraInsetPx = resolveBannerExtraInsetPx(position)
+                bannerExtraInsetResolved = true
+                if (bannerExtraInsetPx == before) return true
+                reapplyPositionInsetMargins()
+                return false
+            }
+        }
+        bannerInsetWaitView = content
+        bannerInsetWaitListener = listener
+        content.viewTreeObserver.addOnPreDrawListener(listener)
+    }
+
+    private fun cancelBannerInsetWait() {
+        val view = bannerInsetWaitView
+        val listener = bannerInsetWaitListener
+        bannerInsetWaitView = null
+        bannerInsetWaitListener = null
+        if (view != null && listener != null) {
+            val observer = view.viewTreeObserver
+            if (observer.isAlive) observer.removeOnPreDrawListener(listener)
+        }
+    }
+
+    /** Height a banner can use, for capping the app's extra space at half of it. */
+    private fun availableHeightPx(): Int {
+        val parentHeight = (parent as? View)?.height?.takeIf { it > 0 }
+        return parentHeight ?: resources.displayMetrics.heightPixels
     }
 
     private fun getStatusBarHeight(): Int {

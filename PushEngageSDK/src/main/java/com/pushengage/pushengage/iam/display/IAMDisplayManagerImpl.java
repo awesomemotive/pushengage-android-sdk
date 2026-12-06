@@ -452,6 +452,7 @@ public class IAMDisplayManagerImpl implements IAMDisplayManager {
         // height,
         // and it will be updated after the content is fully loaded and measured by the
         // WebView
+        webViewContainer.setMessageContext(message.id);
         webViewContainer.updateLayout(message.position, 0);
 
         // Add to root view if not already attached

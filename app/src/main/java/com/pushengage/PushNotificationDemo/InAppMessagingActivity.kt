@@ -1,6 +1,7 @@
 package com.pushengage.PushNotificationDemo
 
 import android.content.res.Configuration
+import android.content.Intent
 import android.os.Bundle
 import android.util.Log
 import android.widget.Button
@@ -84,6 +85,20 @@ class InAppMessagingActivity : AppCompatActivity(), IAMCustomActionHandler {
     private fun setupButtonListeners() {
         val eventInput = findViewById<EditText>(R.id.etEventName)
         val paramsInput = findViewById<EditText>(R.id.etEventParams)
+
+        // Opens a bottom navigation layout that shows `setIAMInsetsProvider` keeping a
+        // bottom banner clear of the bottom nav. Uses the event typed above, so point it at a
+        // campaign whose position is Bottom.
+        findViewById<Button>(R.id.btnBannerInsetsDemo).setOnClickListener {
+            val eventName = eventInput.text?.toString()?.trim().orEmpty()
+            if (eventName.isEmpty()) {
+                Toast.makeText(this, "Enter the event of a Bottom-position campaign first", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            startActivity(Intent(this, BannerInsetsDemoActivity::class.java)
+                    .putExtra(BannerInsetsDemoActivity.EXTRA_EVENT, eventName)
+                    .putExtra(BannerInsetsDemoActivity.EXTRA_PARAMETERS, paramsInput.text?.toString()?.trim()))
+        }
 
         findViewById<Button>(R.id.btnTriggerEvent).setOnClickListener {
             val eventName = eventInput.text?.toString()?.trim().orEmpty()

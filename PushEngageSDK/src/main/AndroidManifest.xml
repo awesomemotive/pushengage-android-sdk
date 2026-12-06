@@ -11,8 +11,13 @@
 
     <application
         android:requestLegacyExternalStorage="true">
+        <!-- taskAffinity="": every notification tap gets its own short-lived task. With the
+             app's affinity, a tap made while the app was closed left a task whose root was
+             this handler, and every later tap only brought that task to the front without
+             running the handler (no link opened, no click recorded). -->
         <activity
             android:name=".notificationhandling.PENotificationHandlerActivity"
+            android:taskAffinity=""
             android:noHistory="true"
             android:excludeFromRecents="true"
             android:exported="false" />

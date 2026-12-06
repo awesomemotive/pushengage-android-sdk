@@ -1,7 +1,7 @@
 package com.pushengage.pushengage.helper;
 
 public class PEConstants {
-    public static final String SDK_VERSION = "1.0.1";
+    public static final String SDK_VERSION = "1.1.0";
 
     public static final String PROD = "PRODUCTION";
     public static final String STG = "STAGING";
@@ -60,6 +60,17 @@ public class PEConstants {
     public static final String DATA_EXTRA = "data";
     public static final String ID_EXTRA = "id";
     public static final String ACTION_EXTRA = "action";
+    // Carried to PENotificationHandlerActivity only, to build the notification open result.
+    // Prefixed so they cannot collide with extras the host app reads from its own intents.
+    public static final String TITLE_EXTRA = "pe_title";
+    public static final String BODY_EXTRA = "pe_body";
+    public static final String LAUNCH_URL_EXTRA = "pe_launch_url";
+    public static final String ACTION_BUTTONS_EXTRA = "pe_action_buttons";
+    public static final String SPONSORED_EXTRA = "pe_sponsored";
+
+    // AndroidManifest <meta-data> key: false = the app opens notification links itself
+    // (from its notification open handler); absent or true = the SDK opens them.
+    public static final String AUTO_HANDLE_DEEPLINK_URL_META_DATA = "com.pushengage.auto_handle_deeplink_url";
 
     // In-App Messaging Constants
     public static final String IAM_SYNC_WORK = "IAM_SYNC_WORK";

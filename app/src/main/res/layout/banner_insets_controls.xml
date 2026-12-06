@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The banner insets demo's controls: the Shop tab, and (picker, second button and log hidden)
+     the screen without a bottom nav. Styled like the In-App Messaging screen. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical"
+    android:padding="16dp">
+
+    <TextView
+        android:id="@+id/tvEventInfo"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginBottom="16dp"
+        android:textSize="14sp" />
+
+    <com.google.android.material.button.MaterialButtonToggleGroup
+        android:id="@+id/modePicker"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginBottom="16dp"
+        app:selectionRequired="true"
+        app:singleSelection="true">
+
+        <Button
+            android:id="@+id/modeOff"
+            style="@style/BannerInsetsModeButton"
+            android:text="Off" />
+
+        <Button
+            android:id="@+id/modeFixed"
+            style="@style/BannerInsetsModeButton"
+            android:text="Fixed 120" />
+
+        <Button
+            android:id="@+id/modeBottomNav"
+            style="@style/BannerInsetsModeButton"
+            android:text="Bottom nav" />
+
+        <Button
+            android:id="@+id/modePerCampaign"
+            style="@style/BannerInsetsModeButton"
+            android:text="Per campaign" />
+    </com.google.android.material.button.MaterialButtonToggleGroup>
+
+    <Button
+        android:id="@+id/btnShowBanner"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginBottom="12dp"
+        android:padding="16dp"
+        android:text="Show banner" />
+
+    <Button
+        android:id="@+id/btnOpenPlainScreen"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginBottom="12dp"
+        android:padding="16dp"
+        android:text="Open screen without bottom nav" />
+
+    <TextView
+        android:id="@+id/tvProviderLog"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:fontFamily="monospace"
+        android:textColor="?android:attr/textColorSecondary"
+        android:textSize="12sp" />
+</LinearLayout>

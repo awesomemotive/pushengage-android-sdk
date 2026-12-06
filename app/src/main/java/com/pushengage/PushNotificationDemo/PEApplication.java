@@ -19,6 +19,10 @@ public class PEApplication extends Application {
     public void onCreate() {
         super.onCreate();
 
+        // Notification taps: set the handler first, before anything can return early, so the
+        // tap that started the app reaches it. See NotificationTapDemo.
+        NotificationTapDemo.INSTANCE.register(this);
+
         // ---------------------------------------------------------------
         // DEMO-ONLY SCAFFOLDING — delete this whole block in a real app.
         //

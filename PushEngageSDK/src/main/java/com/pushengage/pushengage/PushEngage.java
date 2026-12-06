@@ -38,6 +38,12 @@ import com.google.gson.Gson;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.pushengage.pushengage.Callbacks.FcmConfigErrorListener;
+import com.pushengage.pushengage.iam.PEIAMInsets;
+import com.pushengage.pushengage.iam.PEIAMInsetsProvider;
+import com.pushengage.pushengage.iam.display.IAMBannerInsets;
+import com.pushengage.pushengage.Callbacks.PushEngageNotificationOpenHandler;
+import com.pushengage.pushengage.model.PENotificationOpenResult;
+import com.pushengage.pushengage.notificationhandling.PENotificationOpenDispatcher;
 import com.pushengage.pushengage.Callbacks.PushEngageResponseCallback;
 import com.pushengage.pushengage.Callbacks.PushEngagePermissionCallback;
 import com.pushengage.pushengage.internal.subscriber.PESubscriberFieldsHandler;
@@ -387,6 +393,34 @@ public class PushEngage {
      */
     public static void setFcmConfigErrorListener(FcmConfigErrorListener listener) {
         fcmConfigErrorListener = listener;
+    }
+
+    /**
+     * Registers a handler for taps on PushEngage notifications: the notification itself or one
+     * of its action buttons. Set it in {@code Application.onCreate}, before or after
+     * {@code build()}.
+     * <p>
+     * The handler is called on the main thread with a {@link PENotificationOpenResult}: the
+     * notification's tag, title, body, link, additional data and buttons, plus what was tapped
+     * (body or button, the button's id, the link it points at). Taps that arrive while no
+     * handler is set, such as the tap that started the app, are kept in memory and delivered
+     * in order once a handler is set. Sponsored notifications are not delivered.
+     * <p>
+     * By default the SDK still opens the notification's link itself, as without a handler, and
+     * the result says so ({@code urlOpenedBySdk} is true). To open links yourself instead, add
+     * this to your app's {@code AndroidManifest.xml}, inside {@code <application>}:
+     * <pre>{@code
+     * <meta-data android:name="com.pushengage.auto_handle_deeplink_url" android:value="false" />
+     * }</pre>
+     * The SDK then only launches your app (with the {@code url} and {@code data} extras, as
+     * today) and leaves navigation to the handler.
+     * <p>
+     * Pass {@code null} to remove the handler.
+     *
+     * @param handler the handler to call for each tap, or {@code null}
+     */
+    public static void setNotificationOpenHandler(@Nullable PushEngageNotificationOpenHandler handler) {
+        PENotificationOpenDispatcher.INSTANCE.setHandler(handler);
     }
 
     /**
@@ -2698,6 +2732,43 @@ public class PushEngage {
                 ((IAMDisplayManagerImpl) displayManager).setCustomActionHandler(handler);
             }
         }
+    }
+
+    /**
+     * Keeps top and bottom banner in-app messages clear of your app's own bars, such as a
+     * bottom navigation bar, a toolbar or a mini player, by letting your app supply the extra
+     * space each time a banner is laid out.
+     * <p>
+     * The provider is called on the main thread right before each top or bottom banner
+     * appears, and again after a configuration change such as rotation, with the campaign's
+     * ID, the banner's position and the activity it is shown on. Return the extra space in dp,
+     * on top of the system bars and the SDK's standard 16dp margin: only {@code top} is used
+     * for top banners and only {@code bottom} for bottom banners. Return
+     * {@link PEIAMInsets#ZERO} for the standard layout. Center and full-screen
+     * messages are unaffected and never call the provider. A negative value counts as 0, the
+     * space is capped at half the screen height, and a provider that throws is treated as 0.
+     * <p>
+     * Fixed space everywhere:
+     * <pre>{@code
+     * PushEngage.setIAMInsetsProvider(message -> new PEIAMInsets(0, 64));
+     * }</pre>
+     * Measuring a bottom navigation bar, where the screen has one:
+     * <pre>{@code
+     * PushEngage.setIAMInsetsProvider(message -> {
+     *     View nav = message.getActivity().findViewById(R.id.bottom_nav);
+     *     if (nav == null || !nav.isShown()) return PEIAMInsets.ZERO;
+     *     float density = message.getActivity().getResources().getDisplayMetrics().density;
+     *     // Leave out the bar's bottom padding: in an edge-to-edge app it is the system
+     *     // navigation bar, which the SDK already keeps clear of.
+     *     return new PEIAMInsets(0, Math.round((nav.getHeight() - nav.getPaddingBottom()) / density));
+     * });
+     * }</pre>
+     * Pass {@code null} to remove the provider; without one, banners use the standard layout.
+     *
+     * @param provider the provider to ask for each banner, or {@code null}
+     */
+    public static void setIAMInsetsProvider(@Nullable PEIAMInsetsProvider provider) {
+        IAMBannerInsets.INSTANCE.setProvider(provider);
     }
 
 }
