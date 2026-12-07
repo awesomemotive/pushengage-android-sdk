@@ -150,33 +150,28 @@ class IAMConfigurationManagerTest {
     }
 
     @Test
-    fun `rotation carries the displayed message over to the recreated activity`() {
+    fun `a screen opened after a rotation handled in place is not taken for a recreation`() {
+        // An activity that declares android:configChanges rotates without being recreated, so
+        // nothing is destroyed, and the next screen opened is a navigation, not a recreation.
+        // This manager must leave it alone. In the app the controller then moves a displayed
+        // campaign to that screen on resume, by design (IAMControllerImplTest, "navigating to
+        // another activity carries the displayed message with it"); no controller is wired here.
         val looper = shadowOf(Looper.getMainLooper())
         val displayManager = IAMDisplayManagerImpl(app, IAMRepository.getInstance(app))
         manager.initialize(app, displayManager)
 
-        // Portrait activity shows a message.
-        val portrait = Robolectric.buildActivity(Activity::class.java).setup().get()
-        manager.onActivityCreated(portrait, null)
-        assertTrue(displayManager.displayMessage(message("msg-a"), portrait))
+        val first = Robolectric.buildActivity(ContentActivity::class.java).setup().get()
+        assertTrue(displayManager.displayMessage(message("msg-a"), first))
         looper.idle()
-        assertEquals("msg-a", displayManager.displayingMessageId)
 
-        // Rotate: the system recreates the activity in landscape.
+        // Rotated in place: the configuration changes, the activity stays.
         RuntimeEnvironment.setQualifiers("+land")
-        val landscape = Robolectric.buildActivity(Activity::class.java).setup().get()
-        manager.onActivityCreated(landscape, null)
+        val second = Robolectric.buildActivity(ContentActivity::class.java).setup().get()
         looper.idleFor(Duration.ofSeconds(1))
 
-        assertEquals(
-            "message must survive the rotation",
-            "msg-a", displayManager.displayingMessageId
-        )
-        val content = landscape.findViewById<android.view.ViewGroup>(android.R.id.content)
-        assertTrue(
-            "message container must be attached to the recreated activity",
-            (0 until content.childCount).any { content.getChildAt(it) is IAMWebViewContainer }
-        )
+        assertEquals("msg-a", displayManager.displayingMessageId)
+        assertTrue("this manager must not move the message", containerOn(first) != null)
+        assertNull("this manager must not move the message", containerOn(second))
 
         displayManager.shutdown()
     }
@@ -186,26 +181,25 @@ class IAMConfigurationManagerTest {
         // React Native / Flutter call Builder.build() from JS/Dart, after the host
         // activity has resumed; Android never replays that resume. The tracker saw
         // it, so initialize must replay it — observable here because the first
-        // rotation is only detected if the replay seeded the activity and config.
+        // rotation is only recognised if the replay seeded the current activity.
         PEActivityTracker.install(app)
         val looper = shadowOf(Looper.getMainLooper())
-        val portrait = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val controller = Robolectric.buildActivity(ContentActivity::class.java).setup()
 
         val displayManager = IAMDisplayManagerImpl(app, IAMRepository.getInstance(app))
         manager.initialize(app, displayManager)
         looper.idle()
 
-        assertTrue(displayManager.displayMessage(message("msg-a"), portrait))
+        assertTrue(displayManager.displayMessage(message("msg-a"), controller.get()))
         looper.idle()
 
         RuntimeEnvironment.setQualifiers("+land")
-        val landscape = Robolectric.buildActivity(Activity::class.java).setup().get()
+        controller.recreate()
         looper.idleFor(Duration.ofSeconds(1))
 
-        val content = landscape.findViewById<android.view.ViewGroup>(android.R.id.content)
         assertTrue(
             "first rotation after a late init must carry the message to the new activity",
-            (0 until content.childCount).any { content.getChildAt(it) is IAMWebViewContainer }
+            containerOn(controller.get()) != null
         )
 
         displayManager.shutdown()
@@ -329,6 +323,145 @@ class IAMConfigurationManagerTest {
         displayManager.shutdown()
     }
 
+    /**
+     * A screen built the usual way: `setContentView` after `super.onCreate`, with a 56dp bottom
+     * bar. `super.onCreate` is where the lifecycle callbacks' onActivityCreated runs, so anything
+     * the SDK attaches there is wiped by the `setContentView` that follows.
+     */
+    class ContentActivity : Activity() {
+        lateinit var bottomBar: android.view.View
+
+        override fun onCreate(savedInstanceState: android.os.Bundle?) {
+            super.onCreate(savedInstanceState)
+            val density = resources.displayMetrics.density
+            bottomBar = android.view.View(this).apply { tag = "bottom-bar" }
+            setContentView(android.widget.FrameLayout(this).apply {
+                tag = "app-content"
+                addView(bottomBar, android.widget.FrameLayout.LayoutParams(
+                        android.view.ViewGroup.LayoutParams.MATCH_PARENT, (56 * density).toInt(),
+                        android.view.Gravity.BOTTOM))
+            })
+        }
+    }
+
+    private fun containerOn(activity: Activity): IAMWebViewContainer? {
+        val content = activity.findViewById<android.view.ViewGroup>(android.R.id.content)
+        return (0 until content.childCount).map { content.getChildAt(it) }
+                .firstOrNull { it is IAMWebViewContainer } as IAMWebViewContainer?
+    }
+
+    @Test
+    fun `a rotation that recreates the activity keeps the message on the new screen`() {
+        // The real order: the old activity stops and is destroyed (changing configurations),
+        // then the new one runs onCreate, where onActivityCreated fires before setContentView.
+        // Clearing the old activity in onActivityDestroyed hid the rotation from
+        // onActivityCreated, and re-attaching inside onActivityCreated put the message in a
+        // content view that setContentView then emptied.
+        val looper = shadowOf(Looper.getMainLooper())
+        val displayManager = IAMDisplayManagerImpl(app, IAMRepository.getInstance(app))
+        manager.initialize(app, displayManager)
+
+        val controller = Robolectric.buildActivity(ContentActivity::class.java).setup()
+        assertTrue(displayManager.displayMessage(message("msg-a"), controller.get()))
+        looper.idle()
+
+        RuntimeEnvironment.setQualifiers("+land")
+        controller.recreate()
+        looper.idleFor(Duration.ofSeconds(1))
+        val landscape = controller.get()
+
+        assertEquals("message must survive the rotation", "msg-a", displayManager.displayingMessageId)
+        assertTrue("the message must be on the recreated screen", containerOn(landscape) != null)
+        val content = landscape.findViewById<android.view.ViewGroup>(android.R.id.content)
+        assertTrue("the app's own content must still be there",
+                content.findViewWithTag<android.view.View>("app-content") != null)
+
+        displayManager.shutdown()
+    }
+
+    @Test
+    fun `a message that is closing is not moved to the recreated screen`() {
+        // Rotating during the close animation: moving the message re-displayed it on the new
+        // screen, and the animation's end then removed that copy and completed the message.
+        val looper = shadowOf(Looper.getMainLooper())
+        val displayManager = IAMDisplayManagerImpl(app, IAMRepository.getInstance(app))
+        manager.initialize(app, displayManager)
+
+        val controller = Robolectric.buildActivity(ContentActivity::class.java).setup()
+        assertTrue(displayManager.displayMessage(message("msg-a"), controller.get()))
+        looper.idle()
+        // The close animation has started (its timing can't be held in a Robolectric recreate).
+        IAMDisplayManagerImpl::class.java.getDeclaredField("isAnimatingDismissal").apply {
+            isAccessible = true
+            setBoolean(displayManager, true)
+        }
+
+        RuntimeEnvironment.setQualifiers("+land")
+        controller.recreate()
+        looper.idle()
+
+        assertNull("the closing message must not be shown on the recreated screen", containerOn(controller.get()))
+
+        displayManager.shutdown()
+    }
+
+    @Test
+    fun `switching to dark mode keeps the message on the recreated screen`() {
+        // Dark mode, language and font size recreate the activity just as rotation does, with
+        // the same orientation and size: the message must move to the new instance, not stay
+        // on the destroyed one.
+        val looper = shadowOf(Looper.getMainLooper())
+        val displayManager = IAMDisplayManagerImpl(app, IAMRepository.getInstance(app))
+        manager.initialize(app, displayManager)
+
+        val controller = Robolectric.buildActivity(ContentActivity::class.java).setup()
+        assertTrue(displayManager.displayMessage(message("msg-a"), controller.get()))
+        looper.idle()
+
+        RuntimeEnvironment.setQualifiers("+night")
+        controller.recreate()
+        looper.idleFor(Duration.ofSeconds(1))
+
+        assertEquals("message must survive the theme change", "msg-a", displayManager.displayingMessageId)
+        assertTrue("the message must be on the recreated screen", containerOn(controller.get()) != null)
+
+        displayManager.shutdown()
+    }
+
+    @Test
+    fun `after a recreating rotation the insets provider measures the new screen`() {
+        // The provider is asked again for the new activity, once its views are laid out, so
+        // measuring its bars gives their real size rather than 0 (or an uninitialized view).
+        val looper = shadowOf(Looper.getMainLooper())
+        val displayManager = IAMDisplayManagerImpl(app, IAMRepository.getInstance(app))
+        manager.initialize(app, displayManager)
+        val answers = mutableListOf<Pair<Activity, Int>>()
+        com.pushengage.pushengage.PushEngage.setIAMInsetsProvider { info ->
+            val bar = (info.activity as ContentActivity).bottomBar
+            val dp = Math.round(bar.height / info.activity.resources.displayMetrics.density)
+            answers.add(info.activity to dp)
+            com.pushengage.pushengage.iam.PEIAMInsets(bottom = dp)
+        }
+        try {
+            val controller = Robolectric.buildActivity(ContentActivity::class.java).setup()
+            looper.idle()
+            assertTrue(displayManager.displayMessage(message("msg-b", IAMPosition.BOTTOM), controller.get()))
+            looper.idle()
+
+            RuntimeEnvironment.setQualifiers("+land")
+            controller.recreate()
+            looper.idleFor(Duration.ofSeconds(1))
+            val landscape = controller.get()
+
+            val last = answers.lastOrNull()
+            assertSame("the provider must be asked for the recreated activity", landscape, last?.first)
+            assertEquals("the provider must see the laid-out bar", 56, last?.second)
+        } finally {
+            com.pushengage.pushengage.PushEngage.setIAMInsetsProvider(null)
+            displayManager.shutdown()
+        }
+    }
+
     @Test
     fun `cleanup allows a fresh singleton to be created`() {
         manager.cleanup(app)
@@ -339,8 +472,8 @@ class IAMConfigurationManagerTest {
         manager = fresh
     }
 
-    private fun message(id: String) = IAMMessage(
-        id, IAMPosition.CENTER, "<html><body>hi</body></html>", 0L,
+    private fun message(id: String, position: IAMPosition = IAMPosition.CENTER) = IAMMessage(
+        id, position, "<html><body>hi</body></html>", 0L,
         true, "{}", null, null, 1, null, null, "{\"type\":\"auto\"}"
     )
 }

@@ -109,6 +109,8 @@ public class MainActivity extends AppCompatActivity {
         btnGetSubscriberId = findViewById(R.id.btn_get_subscriber_id);
         btnComposeTest = findViewById(R.id.btn_compose_test);
         btnInAppMessaging = findViewById(R.id.btn_in_app_messaging);
+        findViewById(R.id.btn_notification_taps).setOnClickListener(
+                v -> startActivity(new Intent(this, NotificationTapsActivity.class)));
         progressBar = findViewById(R.id.progress_bar);
         tvEnvChip = findViewById(R.id.tv_env_chip);
         tvAppIdValue = findViewById(R.id.tv_app_id_value);

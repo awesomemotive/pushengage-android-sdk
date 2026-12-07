@@ -65,6 +65,14 @@
                 android:padding="16dp"
                 android:text="Trigger Event" />
 
+            <Button
+                android:id="@+id/btnBannerInsetsDemo"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="12dp"
+                android:padding="16dp"
+                android:text="Banner Insets Demo (bottom nav)" />
+
             <View
                 android:layout_width="match_parent"
                 android:layout_height="1dp"

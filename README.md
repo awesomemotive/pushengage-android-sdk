@@ -99,7 +99,7 @@ plugins {
 }
 
 dependencies {
-    implementation 'com.github.awesomemotive:pushengage-android-sdk:1.0.1'
+    implementation 'com.github.awesomemotive:pushengage-android-sdk:1.1.0'
     implementation platform('com.google.firebase:firebase-bom:26.1.1')
 }
 ```
@@ -216,6 +216,7 @@ String status = PushEngage.getNotificationPermissionStatus();
 | Category | Methods |
 |----------|---------|
 | **Setup** | `Builder.addContext().setAppId().build()`, `enableLogging`, `setSmallIconResource`, `setBadgeCount`, `setFcmConfigErrorListener`, `getSdkVersion` |
+| **Notification Taps** | `setNotificationOpenHandler` |
 | **Permissions** | `requestNotificationPermission`, `getNotificationPermissionStatus` |
 | **Subscription** | `subscribe`, `unsubscribe`, `getSubscriptionStatus`, `getSubscriptionNotificationStatus` |
 | **User Identity** | `identify`, `logout`, `addProfileId` |
@@ -224,7 +225,7 @@ String status = PushEngage.getNotificationPermissionStatus();
 | **Segments** | `addSegment`, `removeSegment`, `addDynamicSegment` |
 | **Events** | `sendTriggerEvent`, `sendGoal`, `trackEvent`, `addAlert` |
 | **Campaigns** | `automatedNotification` (enable/disable) |
-| **In-App Messaging** | `triggerIAMEvent`, `setIAMCustomActionHandler` |
+| **In-App Messaging** | `triggerIAMEvent`, `setIAMCustomActionHandler`, `setIAMInsetsProvider` |
 
 Full API reference: [Android SDK Documentation](https://www.pushengage.com/api/mobile-sdk/android-sdk)
 
@@ -251,6 +252,34 @@ Control the numeric badge associated with notifications the SDK builds afterward
 ### Set FCM Config Error Listener
 
 Register a callback that fires when the SDK detects a mismatch between your app's local Firebase configuration and the configuration registered for your PushEngage site. Use this during integration to catch sender-ID or project-ID drift early — when a mismatch is detected at sync time, the SDK also skips the subscriber-add call so a permanently-undeliverable subscriber is not created on the server. Pass `null` to clear a previously-registered listener.
+
+### Handling Notification Taps
+
+Register a handler to hear about every tap on a PushEngage notification, on its body or on one of its action buttons. Set it in `Application.onCreate`:
+
+```java
+PushEngage.setNotificationOpenHandler(result -> {
+    PENotification notification = result.getNotification();     // tag, title, body, launchUrl, additionalData, actionButtons
+    PENotificationAction action = result.getNotificationAction(); // actionType (OPENED/TAKEN), actionId, url, urlOpenedBySdk
+    if (!action.getUrlOpenedBySdk() && action.getUrl() != null) {
+        // navigate to the screen for action.getUrl()
+    }
+});
+```
+
+- The handler is called on the main thread. A body tap has `actionType` `OPENED` and no `actionId`; a button tap has `TAKEN` and `actionId` `"action1"`, `"action2"`, and so on. `url` is the link the tap points at: for a body tap the notification's link, else its common link; for a button tap the button's own link, else the notification's common link (a button with neither has no `url`, even when the notification has a link).
+- Taps that happen before a handler is set, such as the tap that started your app, are kept and delivered in order once you set one. They are kept in memory only: at most the latest 32, and none survive the app's process being killed, so set the handler early, in `Application.onCreate`.
+- Click analytics are recorded as before. Sponsored notifications are always opened by the SDK and are not delivered to the handler.
+
+**Who opens the link.** By default the SDK still opens the notification's link itself, as it does without a handler, and the handler gets `urlOpenedBySdk = true`. It opens a link of any kind, web or app link. The iOS SDK defaults the other way: it leaves links to the app unless `PushEngageAutoHandleDeeplinkURL` is set, and then opens only `http` and `https` links. If your app runs on both, set the switch on each platform rather than relying on the defaults. To open links yourself, add this to your app's `AndroidManifest.xml`, inside `<application>`:
+
+```xml
+<meta-data
+    android:name="com.pushengage.auto_handle_deeplink_url"
+    android:value="false" />
+```
+
+The SDK then only launches your app (with the `url` and `data` intent extras, as for a notification without a link) and the handler gets `urlOpenedBySdk = false`. The handler can run while your app is still being launched, before its first screen exists, so store the route in the handler and open it once your first screen is showing, as the example app's `NotificationTapDemo` does. Starting the target screen from the handler itself only works when your app is already running: on a cold start, a launcher or splash screen that opens your main screen puts it on top of the one the handler started.
 
 ---
 
@@ -315,6 +344,30 @@ PushEngage.setIAMCustomActionHandler(new IAMCustomActionHandler() {
 
 Buttons with an **Open URL** action open `http`/`https` links in the external browser; a URL without a scheme is treated as `https`. Other schemes, including custom app deep links such as `myapp://…`, are not opened. To navigate inside your app, use a **Custom action** and route on `parameters.get("action")` in your handler.
 
+### Keeping Banners Clear of Your Navigation
+
+Top and bottom banner messages keep a 16dp margin from the system bars. If your app has its own bars at the screen edge, such as a bottom navigation bar, a toolbar or a mini player, set an insets provider so banners sit clear of them:
+
+```java
+// Fixed space on every screen
+PushEngage.setIAMInsetsProvider(message -> new PEIAMInsets(0, 64));
+
+// Or measure the current screen
+PushEngage.setIAMInsetsProvider(message -> {
+    View nav = message.getActivity().findViewById(R.id.bottom_nav);
+    if (nav == null || !nav.isShown()) return PEIAMInsets.ZERO;
+    float density = message.getActivity().getResources().getDisplayMetrics().density;
+    // Leave out the bar's bottom padding: in an edge-to-edge app it is the system navigation
+    // bar, which the SDK already keeps clear of.
+    return new PEIAMInsets(0, Math.round((nav.getHeight() - nav.getPaddingBottom()) / density));
+});
+```
+
+- The SDK asks the provider on the main thread right before each top or bottom banner appears, and again after a configuration change such as rotation. `message` carries the campaign's `messageId`, its `position` (`TOP` or `BOTTOM`) and the `activity` it is shown on.
+- Return the extra space in dp, on top of the system bars and the 16dp margin. Only `top` is used for top banners and only `bottom` for bottom banners; add heights up for stacked bars.
+- Center and full-screen messages never call the provider. Negative values count as 0, the space is capped at half the screen height, and a provider that throws is treated as 0.
+- Pass `null` to remove the provider. Without one, banners are laid out exactly as before.
+
 ### Notification Permission Actions
 
 In-App Message actions that request notification permission (Android 13+/API 33+) are fully self-contained: the SDK receives the permission result itself and automatically subscribes the user on grant. No `onRequestPermissionsResult` forwarding or other host-app code is required.
@@ -323,7 +376,7 @@ In-App Message actions that request notification permission (Android 13+/API 33+
 
 ## Example Project
 
-Check out the complete example app in the **`app/`** directory, demonstrating notification permissions, subscriber management, segments, and triggered campaigns.
+Check out the complete example app in the **`app/`** directory, demonstrating notification permissions, subscriber management, segments, and triggered campaigns. It also has a **Notification Taps** screen (build with `-PpeAutoHandleDeeplinkUrl=false` to let the app open links) and a **Banner Insets Demo** on the In-App Messaging screen.
 
 ---
 

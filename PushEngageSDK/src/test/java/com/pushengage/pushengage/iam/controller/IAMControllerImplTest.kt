@@ -71,6 +71,7 @@ class IAMControllerImplTest {
     @After
     fun tearDown() {
         controller.shutdown()
+        if (factoryWired) setFactoryInstance(null)
         com.pushengage.pushengage.helper.PELogger.enableLogging(false)
         // Restore the database singleton a query-recorder test replaced. Other
         // test classes bind the static IAMRepository.getInstance singleton to
@@ -96,9 +97,10 @@ class IAMControllerImplTest {
     private fun campaign(
         id: String,
         trigger: IAMTriggerCondition,
-        priority: Int = 1
+        priority: Int = 1,
+        position: IAMPosition = IAMPosition.CENTER
     ) = IAMMessageResponse(
-        id, IAMPosition.CENTER, "<html><body>$id</body></html>", 0L, false,
+        id, position, "<html><body>$id</body></html>", 0L, false,
         emptyMap(), null, null, priority, null, null, trigger
     )
 
@@ -1015,5 +1017,64 @@ class IAMControllerImplTest {
         assertEquals("2.5", properties.getUserAttribute("attr.rate"))
         assertEquals("gold", properties.getUserAttribute("attr.plan"))
         assertEquals(setOf("vip", "120"), properties.getSegments())
+    }
+
+    // ------------------------------------------- lifecycle, with the whole stack
+
+    private var factoryWired = false
+
+    /** IAMConfigurationManager reaches the controller through the factory, as in the app. */
+    private fun setFactoryInstance(instance: IAMController?) {
+        val field = IAMControllerFactory::class.java.getDeclaredField("instance")
+        field.isAccessible = true
+        field.set(null, instance)
+        factoryWired = instance != null
+    }
+
+    /**
+     * The controller as the SDK runs it: the factory hands it out and its lifecycle manager
+     * gets every activity callback. Activities are built after this, so their lifecycle
+     * reaches the SDK exactly as an app's would.
+     */
+    private fun initializeWithLifecycle() {
+        setFactoryInstance(controller)
+        controller.initialize(context, prefs)
+        controller.resume()
+    }
+
+    private fun appScreen() = Robolectric.buildActivity(
+            com.pushengage.pushengage.iam.util.IAMConfigurationManagerTest.ContentActivity::class.java).setup()
+
+    @Test
+    fun `a rotation keeps a campaign on the recreated screen`() {
+        initializeWithLifecycle()
+        seed(campaign("first", IAMTriggerCondition("custom", "sale", null), position = IAMPosition.BOTTOM))
+        val screen = appScreen()
+        controller.processTrigger("sale")
+        awaitDisplayed("first")
+        assertTrue("precondition: the campaign is on the screen", hostsContainer(screen.get()))
+
+        org.robolectric.RuntimeEnvironment.setQualifiers("+land")
+        screen.recreate()
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(1))
+
+        assertEquals("first", displayingId())
+        assertTrue("the campaign must be on the recreated screen", hostsContainer(screen.get()))
+    }
+
+    @Test
+    fun `a dark mode switch keeps a campaign on the recreated screen`() {
+        initializeWithLifecycle()
+        seed(campaign("first", IAMTriggerCondition("custom", "sale", null), position = IAMPosition.BOTTOM))
+        val screen = appScreen()
+        controller.processTrigger("sale")
+        awaitDisplayed("first")
+
+        org.robolectric.RuntimeEnvironment.setQualifiers("+night")
+        screen.recreate()
+        shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(1))
+
+        assertEquals("first", displayingId())
+        assertTrue("the campaign must be on the recreated screen", hostsContainer(screen.get()))
     }
 }

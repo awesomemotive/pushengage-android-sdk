@@ -204,6 +204,8 @@ internal class PEServiceHandler(private val context: Context,
                 val payloadPOJO = gson.fromJson(json, FCMPayloadModel::class.java)
                 payloadPOJO?.channelId = channelId
                 payloadPOJO?.notificationId = id
+                // The fetched content has no `rf`; mark it so its taps are handled as sponsored.
+                payloadPOJO?.reFetch = "1"
                 val notificationManagerCompat = NotificationManagerCompat.from(context.applicationContext)
                 if (notificationManagerCompat.areNotificationsEnabled()) {
                     trackNotificationViewed(payloadPOJO.tag, false)

@@ -5,6 +5,30 @@ All notable changes to the PushEngage Android SDK are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-06
+
+### Added
+- **Notification open handler.** `PushEngage.setNotificationOpenHandler` gives the app every tap
+  on a notification or one of its action buttons: the notification's tag, title, body, link,
+  additional data and buttons, plus what was tapped and the link it points at. Taps that happen
+  before the handler is set, such as the tap that starts the app, are delivered once it is set.
+  The SDK still opens notification links itself by default; set the manifest meta-data
+  `com.pushengage.auto_handle_deeplink_url` to `false` to open them from the handler instead.
+  Click analytics are unchanged, and sponsored notifications are always opened by the SDK.
+- **Keep banners clear of your app's navigation.** `PushEngage.setIAMInsetsProvider`
+  lets the app supply extra space for top and bottom banner in-app messages, so a bottom banner
+  no longer has to cover a bottom navigation bar. The SDK asks it right before each banner
+  appears and after rotation. Center and full-screen messages are unchanged, and without a
+  provider banners are laid out exactly as before.
+
+### Fixed
+- **Notification taps keep working after the app was opened from a notification.** When the
+  app was closed and the user opened it by tapping a notification that led into the app (your
+  own deep link, or a notification without a link), every later notification tap only brought
+  the app to the front: the link was not opened and the click was not counted, until the user
+  swiped the app away. Each tap now runs in its own short-lived task, so it always opens its
+  link and records the click.
+
 ## [1.0.1] - 2026-10-07
 
 ### Fixed
@@ -111,6 +135,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 - Initial release: push notifications for Android apps via Firebase Cloud Messaging.
 
+[1.1.0]: https://github.com/awesomemotive/pushengage-android-sdk/releases/tag/1.1.0
 [1.0.0]: https://github.com/awesomemotive/pushengage-android-sdk/releases/tag/1.0.0
 [0.1.0]: https://github.com/awesomemotive/pushengage-android-sdk/releases/tag/0.1.0
 [0.0.6]: https://github.com/awesomemotive/pushengage-android-sdk/releases/tag/0.0.6

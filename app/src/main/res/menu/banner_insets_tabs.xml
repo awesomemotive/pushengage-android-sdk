@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The banner insets demo's tabs, as in the iOS example app. -->
+<menu xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:id="@+id/tab_shop" android:icon="@drawable/ic_demo_shop" android:title="Shop" />
+    <item android:id="@+id/tab_cart" android:icon="@drawable/ic_demo_cart" android:title="Cart" />
+    <item android:id="@+id/tab_account" android:icon="@drawable/ic_demo_account" android:title="Account" />
+    <item android:id="@+id/tab_settings" android:icon="@drawable/ic_demo_settings" android:title="Settings" />
+</menu>

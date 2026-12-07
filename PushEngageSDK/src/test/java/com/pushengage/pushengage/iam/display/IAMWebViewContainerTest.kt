@@ -14,6 +14,10 @@ import androidx.core.graphics.Insets
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.pushengage.pushengage.helper.PELogger
+import com.pushengage.pushengage.PushEngage
+import com.pushengage.pushengage.iam.PEIAMInsets
+import com.pushengage.pushengage.iam.PEIAMMessageInfo
+import com.pushengage.pushengage.iam.PEIAMPosition
 import com.pushengage.pushengage.iam.model.IAMPosition
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -211,6 +215,155 @@ class IAMWebViewContainerTest {
     fun `bottom banner does not add the navigation bar twice in a classic host`() {
         val lp = bannerAfterInsets(IAMPosition.BOTTOM, anchorTop = statusBarPx)
         assertEquals(dp16(), lp.bottomMargin)
+    }
+
+    // ------------------------------------------- app-supplied banner insets
+
+    private fun dp(value: Int) = Math.round(value * activity.resources.displayMetrics.density)
+
+    private val providerCalls = mutableListOf<PEIAMMessageInfo>()
+
+    private fun useInsets(top: Int, bottom: Int) {
+        PushEngage.setIAMInsetsProvider { info ->
+            providerCalls.add(info)
+            PEIAMInsets(top, bottom)
+        }
+    }
+
+    @After
+    fun clearInsetsProvider() {
+        PushEngage.setIAMInsetsProvider(null)
+    }
+
+    @Config(sdk = [34])
+    @Test
+    fun `bottom banner adds the app's bottom inset in an edge-to-edge host`() {
+        useInsets(top = 30, bottom = 56)
+        container.setMessageContext("campaign-1")
+        val lp = bannerAfterInsets(IAMPosition.BOTTOM, anchorTop = 0)
+        assertEquals(navBarPx + dp16() + dp(56), lp.bottomMargin)
+        assertEquals(PEIAMPosition.BOTTOM, providerCalls.single().position)
+        assertEquals("campaign-1", providerCalls.single().messageId)
+        assertSame(activity, providerCalls.single().activity)
+    }
+
+    @Config(sdk = [34])
+    @Test
+    fun `bottom banner adds the app's bottom inset in a classic host`() {
+        useInsets(top = 0, bottom = 56)
+        val lp = bannerAfterInsets(IAMPosition.BOTTOM, anchorTop = statusBarPx)
+        assertEquals(dp16() + dp(56), lp.bottomMargin)
+    }
+
+    @Config(sdk = [34])
+    @Test
+    fun `top banner adds only the app's top inset`() {
+        useInsets(top = 40, bottom = 300)
+        val lp = bannerAfterInsets(IAMPosition.TOP, anchorTop = statusBarPx)
+        assertEquals(dp16() + dp(40), lp.topMargin)
+        assertEquals(PEIAMPosition.TOP, providerCalls.single().position)
+    }
+
+    @Test
+    fun `center and full-screen messages never ask the provider`() {
+        useInsets(top = 40, bottom = 40)
+        container.updateLayout(IAMPosition.CENTER, 200)
+        container.setMessageContext("m2")
+        container.updateLayout(IAMPosition.FULL, 200)
+        assertTrue(providerCalls.isEmpty())
+    }
+
+    @Test
+    fun `provider is asked once per display, not on every layout`() {
+        useInsets(top = 0, bottom = 56)
+        container.setMessageContext("m1")
+        container.updateLayout(IAMPosition.BOTTOM, 0)
+        container.updateLayout(IAMPosition.BOTTOM, 120) // content measured
+        container.updateLayout(IAMPosition.BOTTOM, 160)
+        assertEquals(1, providerCalls.size)
+
+        container.setMessageContext("m2") // next display pass (or re-display in a new activity)
+        container.updateLayout(IAMPosition.BOTTOM, 0)
+        assertEquals(listOf("m1", "m2"), providerCalls.map { it.messageId })
+    }
+
+    @Test
+    fun `provider is asked again after a configuration change`() {
+        useInsets(top = 0, bottom = 56)
+        container.setMessageContext("m1")
+        container.updateLayout(IAMPosition.BOTTOM, 120)
+        // View.dispatchConfigurationChanged is how the framework delivers a rotation.
+        container.dispatchConfigurationChanged(activity.resources.configuration)
+        assertEquals("not asked against the layout of the old orientation", 1, providerCalls.size)
+        // The next frame, once the screen is laid out for the new configuration.
+        activity.findViewById<View>(android.R.id.content).viewTreeObserver.dispatchOnPreDraw()
+        assertEquals(2, providerCalls.size)
+    }
+
+    @Test
+    fun `an answer that arrives with the next frame moves the banner`() {
+        container.setMessageContext("m1")
+        container.updateLayout(IAMPosition.BOTTOM, 120)
+        useInsets(top = 0, bottom = 56)
+        container.dispatchConfigurationChanged(activity.resources.configuration)
+        activity.findViewById<View>(android.R.id.content).viewTreeObserver.dispatchOnPreDraw()
+        assertEquals(dp16() + dp(56), (webViewChild().layoutParams as FrameLayout.LayoutParams).bottomMargin)
+    }
+
+    @Test
+    fun `a pending ask is dropped when the container is cleaned up`() {
+        useInsets(top = 0, bottom = 56)
+        container.setMessageContext("m1")
+        container.updateLayout(IAMPosition.BOTTOM, 120)
+        container.dispatchConfigurationChanged(activity.resources.configuration)
+        container.cleanup()
+        activity.findViewById<View>(android.R.id.content).viewTreeObserver.dispatchOnPreDraw()
+        assertEquals(1, providerCalls.size)
+    }
+
+    @Test
+    fun `without a provider a bottom banner keeps the standard margin`() {
+        container.setMessageContext("m1")
+        container.updateLayout(IAMPosition.BOTTOM, 120)
+        assertEquals(dp16(), (webViewChild().layoutParams as FrameLayout.LayoutParams).bottomMargin)
+    }
+
+    // --- IAMBannerInsets.resolvePx rules ---
+
+    private fun resolve(position: IAMPosition, availableHeightPx: Int = 2000, density: Float = 2f) =
+        IAMBannerInsets.resolvePx(position, "m", activity, density, availableHeightPx)
+
+    @Test
+    fun `resolve converts dp to px and reads only the banner's own edge`() {
+        useInsets(top = 10, bottom = 56)
+        assertEquals(112, resolve(IAMPosition.BOTTOM))
+        assertEquals(20, resolve(IAMPosition.TOP))
+    }
+
+    @Test
+    fun `resolve treats negative values as zero`() {
+        useInsets(top = -5, bottom = -56)
+        assertEquals(0, resolve(IAMPosition.BOTTOM))
+        assertEquals(0, resolve(IAMPosition.TOP))
+    }
+
+    @Test
+    fun `resolve caps the space at half the available height`() {
+        useInsets(top = 0, bottom = 5000)
+        assertEquals(500, resolve(IAMPosition.BOTTOM, availableHeightPx = 1000))
+    }
+
+    @Test
+    fun `resolve uses zero when the provider throws`() {
+        PushEngage.setIAMInsetsProvider { throw IllegalStateException("app bug") }
+        assertEquals(0, resolve(IAMPosition.BOTTOM))
+    }
+
+    @Test
+    fun `resolve uses zero without a provider or an activity`() {
+        assertEquals(0, resolve(IAMPosition.BOTTOM))
+        useInsets(top = 0, bottom = 56)
+        assertEquals(0, IAMBannerInsets.resolvePx(IAMPosition.BOTTOM, "m", null, 2f, 2000))
     }
 
     // ----------------------------------------------------------------- cleanup

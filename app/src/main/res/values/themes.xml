@@ -85,4 +85,16 @@
         <item name="strokeColor">@color/blue</item>
         <item name="rippleColor">@color/blue</item>
     </style>
+
+    <!-- A segment of the banner insets demo's mode picker. -->
+    <style name="BannerInsetsModeButton" parent="Widget.MaterialComponents.Button.OutlinedButton">
+        <item name="android:layout_width">0dp</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:layout_weight">1</item>
+        <item name="android:textAllCaps">false</item>
+        <item name="android:textSize">12sp</item>
+        <item name="android:maxLines">2</item>
+        <item name="android:paddingStart">2dp</item>
+        <item name="android:paddingEnd">2dp</item>
+    </style>
 </resources>

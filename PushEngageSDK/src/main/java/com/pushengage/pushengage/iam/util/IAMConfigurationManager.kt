@@ -2,7 +2,6 @@ package com.pushengage.pushengage.iam.util
 
 import android.app.Activity
 import android.app.Application
-import android.content.res.Configuration
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -36,7 +35,15 @@ class IAMConfigurationManager private constructor() : Application.ActivityLifecy
     
     private var displayManager: IAMDisplayManagerImpl? = null
     private var currentActivity: WeakReference<Activity>? = null
-    private var lastConfiguration: Configuration? = null
+
+    // The class of the current activity while Android recreates it for a configuration change
+    // (rotation, dark mode, language, font size...): set when it is destroyed, consumed by the
+    // new instance's onActivityCreated.
+    private var recreatingActivityClass: Class<out Activity>? = null
+
+    // The activity recreated by a configuration change, waiting for onActivityStarted to take
+    // over the displayed message: see onActivityCreated.
+    private var pendingReattach: WeakReference<Activity>? = null
 
     // Started activities we have SEEN start. Backgrounding is detected when the
     // last of them stops — an ordinary A→B navigation keeps the app foreground
@@ -90,9 +97,9 @@ class IAMConfigurationManager private constructor() : Application.ActivityLifecy
             if (displayManager == null || resumedSinceInit) return@post
             val activity = PEActivityTracker.resumedActivity() ?: return@post
             PELogger.debug("IAM replaying missed resume for ${activity.javaClass.simpleName}")
-            // Created first so lastConfiguration is seeded: without it the first
-            // rotation of this activity is not detected as a config change and a
-            // displayed message stays on the destroyed instance.
+            // Created first, as a real launch would be: this seeds currentActivity, without
+            // which the first rotation of this activity is not recognised as a recreation
+            // and a displayed message stays on the destroyed instance.
             onActivityCreated(activity, null)
             onActivityStarted(activity)
             onActivityResumed(activity)
@@ -100,29 +107,33 @@ class IAMConfigurationManager private constructor() : Application.ActivityLifecy
     }
 
     override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
-        val currentConfig = activity.resources.configuration
-        
-        // Check if this is a configuration change
-        if (lastConfiguration != null && currentActivity?.get() != null) {
-            val configChanged = isConfigurationChanged(lastConfiguration!!, currentConfig)
-            if (configChanged) {
-                PELogger.debug("Configuration change detected")
-                displayManager?.handleConfigurationChange(activity, true)
-            }
+        // A recreation is recognised by the destroyed activity, not by comparing
+        // configurations: every recreating change counts (dark mode, language and font size
+        // as well as rotation), and a screen opened after an activity that handles rotation
+        // itself is not mistaken for one (that activity is not destroyed).
+        val recreating = recreatingActivityClass
+        recreatingActivityClass = null
+        if (recreating != null && recreating == activity.javaClass) {
+            // Re-attached in onActivityStarted, not here: this callback runs inside the
+            // activity's super.onCreate(), before the app's setContentView(), which would
+            // remove the message container from the content view again. The app's views
+            // don't exist yet either, so the insets provider couldn't measure them.
+            PELogger.debug("Configuration change detected")
+            pendingReattach = WeakReference(activity)
         }
-
-        // Defensive COPY: activity.resources.configuration is a mutable object the
-        // system updates in place on rotation — storing the reference made the
-        // "old" config silently become the new one, so the comparison above never
-        // detected the change and the message was left attached to the destroyed
-        // activity (invisible).
-        lastConfiguration = Configuration(currentConfig)
         currentActivity = WeakReference(activity)
     }
 
     override fun onActivityStarted(activity: Activity) {
         currentActivity = WeakReference(activity)
         startedActivities.add(activity)
+        if (pendingReattach?.get() === activity) {
+            pendingReattach = null
+            // Through the same checks as every other re-attach: a message that is closing
+            // stays closing (moving it re-displayed it, and the close animation's end then
+            // removed the new copy), and nothing moves into an activity that is going away.
+            displayManager?.reattachIfNotHostedBy(activity)
+        }
     }
 
     override fun onActivityResumed(activity: Activity) {
@@ -161,7 +172,7 @@ class IAMConfigurationManager private constructor() : Application.ActivityLifecy
         // successor started yet. Pausing then would DISMISS the displayed
         // message ("app_backgrounded"), completing it and advancing the queue —
         // a rotation must not consume a message. The re-attach to the new
-        // activity is handled by onActivityCreated → handleConfigurationChange.
+        // activity is handled by onActivityCreated → onActivityStarted.
         if (activity.isChangingConfigurations) {
             PELogger.debug("IAM pause skipped: ${activity.javaClass.simpleName} is changing configurations")
             return
@@ -207,8 +218,16 @@ class IAMConfigurationManager private constructor() : Application.ActivityLifecy
         // already been removed by onActivityStopped, making this a no-op.
         startedActivities.remove(activity)
 
-        if (currentActivity?.get() == activity) {
+        // The current activity destroyed for a configuration change is about to be recreated:
+        // the new instance's onActivityCreated takes the displayed message over. Only the
+        // current one: an activity further back that is relaunched when the user returns to it
+        // is not hosting the message.
+        if (currentActivity?.get() === activity) {
+            recreatingActivityClass = if (activity.isChangingConfigurations) activity.javaClass else null
             currentActivity = null
+        }
+        if (pendingReattach?.get() === activity) {
+            pendingReattach = null
         }
         // Keep the controller's current-activity reference in sync so it never
         // points at (and never displays into) a destroyed activity.
@@ -219,22 +238,14 @@ class IAMConfigurationManager private constructor() : Application.ActivityLifecy
     }
 
     /**
-     * Checks if there was a relevant configuration change between old and new configs
-     */
-    private fun isConfigurationChanged(oldConfig: Configuration, newConfig: Configuration): Boolean {
-        return oldConfig.orientation != newConfig.orientation ||
-                oldConfig.screenWidthDp != newConfig.screenWidthDp ||
-                oldConfig.screenHeightDp != newConfig.screenHeightDp
-    }
-
-    /**
      * Cleans up resources and unregisters callbacks
      */
     fun cleanup(application: Application) {
         application.unregisterActivityLifecycleCallbacks(this)
         displayManager = null
         currentActivity = null
-        lastConfiguration = null
+        recreatingActivityClass = null
+        pendingReattach = null
         startedActivities.clear()
         instance = null
         PELogger.debug("IAM Configuration Manager cleaned up")

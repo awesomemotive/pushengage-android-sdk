@@ -454,6 +454,11 @@
                     android:text="@string/in_app_messaging" />
 
                 <Button
+                    android:id="@+id/btn_notification_taps"
+                    style="@style/DemoActionButton"
+                    android:text="@string/notification_taps" />
+
+                <Button
                     android:id="@+id/btn_compose_test"
                     style="@style/DemoActionButton.Accent"
                     android:text="@string/compose_test" />

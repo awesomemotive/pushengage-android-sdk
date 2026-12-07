@@ -110,6 +110,7 @@ internal class PENotificationBuilder(private val context: Context,
 
         clickIntent.putExtra(PEConstants.DATA_EXTRA, additionalData)
         clickIntent.putExtra(PEConstants.ID_EXTRA, payload.notificationId)
+        putOpenResultExtras(clickIntent, payload)
 
         val clickPendingIntent = payload.notificationId?.let { id ->
             PendingIntent.getActivity(context.applicationContext,
@@ -181,7 +182,22 @@ internal class PENotificationBuilder(private val context: Context,
         actionButtonIntent.putExtra(PEConstants.TAG_EXTRA, payload.tag)
         actionButtonIntent.putExtra(PEConstants.ACTION_EXTRA, PEConstants.ACTION_EXTRA + (index + 1))
         actionButtonIntent.putExtra(PEConstants.ID_EXTRA, payload.notificationId)
+        putOpenResultExtras(actionButtonIntent, payload)
         return actionButtonIntent
+    }
+
+    /**
+     * What PENotificationHandlerActivity needs, beyond the tap's own extras, to tell the app's
+     * notification open handler about the tap: the notification's content and whether it is
+     * sponsored. A payload that asks for a re-fetch (`rf` = 1) is a sponsored notification.
+     */
+    private fun putOpenResultExtras(intent: Intent, payload: FCMPayloadModel) {
+        intent.putExtra(PEConstants.TITLE_EXTRA, payload.title)
+        intent.putExtra(PEConstants.BODY_EXTRA, payload.body)
+        intent.putExtra(PEConstants.LAUNCH_URL_EXTRA,
+                if (!payload.url.isNullOrEmpty()) payload.url else payload.commonUrl)
+        intent.putExtra(PEConstants.ACTION_BUTTONS_EXTRA, payload.actionButtons)
+        intent.putExtra(PEConstants.SPONSORED_EXTRA, payload.reFetch.equals("1", ignoreCase = true))
     }
 
     /**

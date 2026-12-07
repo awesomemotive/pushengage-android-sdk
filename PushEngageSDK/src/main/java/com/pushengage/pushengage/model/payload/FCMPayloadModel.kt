@@ -48,7 +48,7 @@ data class FCMPayloadModel(
         val url: String? = null,
         @SerializedName("rf")
         @Expose
-        val reFetch: String? = null,
+        var reFetch: String? = null,
         @SerializedName("pb")
         @Expose
         val postbackData: Any? = null,

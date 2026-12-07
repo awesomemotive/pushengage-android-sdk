@@ -525,4 +525,51 @@ class PENotificationBuilderTest {
         }
         assertEquals("tag-newer", shadowOf(newer.actions[0].actionIntent).savedIntent.getStringExtra(PEConstants.TAG_EXTRA))
     }
+
+    // --- Extras for the notification open handler ---
+
+    @Test
+    fun clickAndButtonIntents_carryTheNotificationForTheOpenHandler() {
+        val buttons = """[{"l":"Buy","i":"","u":"https://shop.example/buy"}]"""
+        val payload = FCMPayloadModel(
+            title = "Sale",
+            body = "50% off",
+            url = "https://shop.example/p/1",
+            actionButtons = buttons,
+            tag = "tag-1",
+            notificationId = 7
+        )
+
+        val notification = builder.createNotificationBuilder(payload, null).build()
+
+        val intents = listOf(
+            shadowOf(notification.contentIntent).savedIntent,
+            shadowOf(notification.actions[0].actionIntent).savedIntent
+        )
+        for (intent in intents) {
+            assertEquals("Sale", intent.getStringExtra(PEConstants.TITLE_EXTRA))
+            assertEquals("50% off", intent.getStringExtra(PEConstants.BODY_EXTRA))
+            assertEquals("https://shop.example/p/1", intent.getStringExtra(PEConstants.LAUNCH_URL_EXTRA))
+            assertEquals(buttons, intent.getStringExtra(PEConstants.ACTION_BUTTONS_EXTRA))
+            assertFalse(intent.getBooleanExtra(PEConstants.SPONSORED_EXTRA, true))
+        }
+    }
+
+    @Test
+    fun launchUrlExtra_fallsBackToCommonUrl() {
+        val payload = FCMPayloadModel(title = "T", body = "B", commonUrl = "https://shop.example/common", notificationId = 8)
+
+        val intent = shadowOf(builder.createNotificationBuilder(payload, null).build().contentIntent).savedIntent
+
+        assertEquals("https://shop.example/common", intent.getStringExtra(PEConstants.LAUNCH_URL_EXTRA))
+    }
+
+    @Test
+    fun reFetchPayload_isMarkedSponsored() {
+        val payload = FCMPayloadModel(title = "T", body = "B", url = "https://sponsor.example", reFetch = "1", notificationId = 9)
+
+        val intent = shadowOf(builder.createNotificationBuilder(payload, null).build().contentIntent).savedIntent
+
+        assertTrue(intent.getBooleanExtra(PEConstants.SPONSORED_EXTRA, false))
+    }
 }

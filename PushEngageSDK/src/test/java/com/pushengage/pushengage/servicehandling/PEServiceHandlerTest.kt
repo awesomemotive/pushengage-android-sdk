@@ -15,6 +15,8 @@ import com.pushengage.pushengage.model.request.UpdateSubscriberStatusRequest
 import com.pushengage.pushengage.model.response.ChannelResponseModel
 import com.pushengage.pushengage.model.response.FetchResponse
 import com.pushengage.pushengage.model.response.NetworkResponse
+import com.pushengage.pushengage.notificationhandling.PENotificationBuilder
+import com.pushengage.pushengage.notificationhandling.PENotificationImageLoaderType
 import okhttp3.Request
 import okhttp3.ResponseBody
 import okio.Timeout
@@ -34,6 +36,7 @@ import org.mockito.Mockito.times
 import org.mockito.Mockito.verify
 import org.mockito.kotlin.argumentCaptor
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import retrofit2.Call
 import retrofit2.Callback
@@ -234,6 +237,39 @@ class PEServiceHandlerTest {
         } finally {
             timerConstruction.close()
         }
+    }
+
+    @Test
+    fun getSponsoredNotificationInfo_fetchedPayloadWithoutRf_tapsAreSponsored() {
+        // The /notification/fetch response carries the ad's content but no `rf`.
+        val data = mapOf("t" to "Ad", "b" to "Ad body", "u" to "https://ad.example/offer", "tag" to "ad-tag")
+        Mockito.`when`(backendClient.fetch(Mockito.any(FetchRequest::class.java)))
+            .thenReturn(ImmediateCall(response = Response.success(FetchResponse(0L, data))))
+        // Notifications off: skips the view call, which this test does not stub.
+        shadowOf(context.getSystemService(NotificationManager::class.java))
+            .setNotificationsEnabled(false)
+
+        var fetched: FCMPayloadModel? = null
+        var sponsored = false
+        handler.getSponsoredNotificationInfo(
+            fetchRequest = FetchRequest("ad-tag", null),
+            channelId = "channel_ad",
+            id = 11,
+            isRetry = false,
+            sendNotification = { payload, isSponsored ->
+                fetched = payload
+                sponsored = isSponsored
+            }
+        )
+
+        assertTrue(sponsored)
+        val notification = PENotificationBuilder(
+            context, com.google.gson.Gson(), prefs,
+            mock(PENotificationImageLoaderType::class.java)
+        ).createNotificationBuilder(fetched!!, null).build()
+        val intent = shadowOf(notification.contentIntent).savedIntent
+        assertEquals("https://ad.example/offer", intent.getStringExtra(PEConstants.URL_EXTRA))
+        assertTrue(intent.getBooleanExtra(PEConstants.SPONSORED_EXTRA, false))
     }
 
     private class ImmediateCall<T>(
