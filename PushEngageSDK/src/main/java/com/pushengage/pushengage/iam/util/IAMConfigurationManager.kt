@@ -6,10 +6,11 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import androidx.annotation.RestrictTo
-import com.pushengage.pushengage.helper.PELogger
 import com.pushengage.pushengage.iam.controller.IAMControllerFactory
 import com.pushengage.pushengage.iam.controller.IAMControllerImpl
 import com.pushengage.pushengage.iam.display.IAMDisplayManagerImpl
+import com.pushengage.pushengage.logging.PELog
+import com.pushengage.pushengage.logging.PESubsystem
 import java.lang.ref.WeakReference
 
 /**
@@ -80,7 +81,7 @@ class IAMConfigurationManager private constructor() : Application.ActivityLifecy
         this.displayManager = displayManager
         resumedSinceInit = false
         application.registerActivityLifecycleCallbacks(this)
-        PELogger.debug("IAM Configuration Manager initialized")
+        PELog.v(PESubsystem.IAM) { "IAM Configuration Manager initialized" }
         replayAlreadyResumedActivity()
     }
 
@@ -96,7 +97,7 @@ class IAMConfigurationManager private constructor() : Application.ActivityLifecy
         mainHandler.post {
             if (displayManager == null || resumedSinceInit) return@post
             val activity = PEActivityTracker.resumedActivity() ?: return@post
-            PELogger.debug("IAM replaying missed resume for ${activity.javaClass.simpleName}")
+            PELog.d(PESubsystem.IAM) { "IAM replaying missed resume for ${activity.javaClass.simpleName}" }
             // Created first, as a real launch would be: this seeds currentActivity, without
             // which the first rotation of this activity is not recognised as a recreation
             // and a displayed message stays on the destroyed instance.
@@ -118,7 +119,7 @@ class IAMConfigurationManager private constructor() : Application.ActivityLifecy
             // activity's super.onCreate(), before the app's setContentView(), which would
             // remove the message container from the content view again. The app's views
             // don't exist yet either, so the insets provider couldn't measure them.
-            PELogger.debug("Configuration change detected")
+            PELog.v(PESubsystem.IAM) { "Configuration change detected" }
             pendingReattach = WeakReference(activity)
         }
         currentActivity = WeakReference(activity)
@@ -148,15 +149,15 @@ class IAMConfigurationManager private constructor() : Application.ActivityLifecy
             
             // Resume the controller to reactivate queue processing and process auto triggers
             controller.resume()
-            PELogger.debug("IAM Controller resumed for activity ${activity.javaClass.simpleName}")
+            PELog.v(PESubsystem.IAM) { "IAM Controller resumed for activity ${activity.javaClass.simpleName}" }
             
             // Log that activity was set as current
-            PELogger.debug("Activity ${activity.javaClass.simpleName} resumed and set as current for IAM")
+            PELog.v(PESubsystem.IAM) { "Activity ${activity.javaClass.simpleName} resumed and set as current for IAM" }
         }
         
         // Resume the display manager when the app comes to the foreground
         displayManager?.resume()
-        PELogger.debug("IAM Display Manager resumed due to activity ${activity.javaClass.simpleName} resuming")
+        PELog.v(PESubsystem.IAM) { "IAM Display Manager resumed due to activity ${activity.javaClass.simpleName} resuming" }
     }
 
     override fun onActivityPaused(activity: Activity) {
@@ -174,7 +175,7 @@ class IAMConfigurationManager private constructor() : Application.ActivityLifecy
         // a rotation must not consume a message. The re-attach to the new
         // activity is handled by onActivityCreated → onActivityStarted.
         if (activity.isChangingConfigurations) {
-            PELogger.debug("IAM pause skipped: ${activity.javaClass.simpleName} is changing configurations")
+            PELog.v(PESubsystem.IAM) { "IAM pause skipped: ${activity.javaClass.simpleName} is changing configurations" }
             return
         }
 
@@ -190,12 +191,12 @@ class IAMConfigurationManager private constructor() : Application.ActivityLifecy
         if (controller is IAMControllerImpl) {
             // Pause the controller to stop queue processing
             controller.pause()
-            PELogger.debug("IAM Controller paused: app went to background from ${activity.javaClass.simpleName}")
+            PELog.v(PESubsystem.IAM) { "IAM Controller paused: app went to background from ${activity.javaClass.simpleName}" }
         }
 
         // Pause the display manager when the app goes to the background
         displayManager?.pause()
-        PELogger.debug("IAM Display Manager paused: app went to background from ${activity.javaClass.simpleName}")
+        PELog.v(PESubsystem.IAM) { "IAM Display Manager paused: app went to background from ${activity.javaClass.simpleName}" }
     }
 
     override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {
@@ -248,6 +249,6 @@ class IAMConfigurationManager private constructor() : Application.ActivityLifecy
         pendingReattach = null
         startedActivities.clear()
         instance = null
-        PELogger.debug("IAM Configuration Manager cleaned up")
+        PELog.d(PESubsystem.IAM) { "IAM Configuration Manager cleaned up" }
     }
 } 

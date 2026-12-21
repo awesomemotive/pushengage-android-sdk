@@ -2,6 +2,8 @@ package com.pushengage.pushengage.iam.repository
 
 import androidx.test.core.app.ApplicationProvider
 import com.google.gson.Gson
+import com.google.gson.JsonArray
+import com.google.gson.JsonElement
 import com.pushengage.pushengage.Database.PERoomDatabase
 import com.pushengage.pushengage.iam.IAMTestDb
 import com.pushengage.pushengage.iam.model.IAMMessageResponse
@@ -98,6 +100,35 @@ class IAMRepositoryTest {
         assertNull("absent campaign still dropped", repository.getMessageById("stale"))
         assertNotNull("survivor kept", repository.getMessageById("survivor"))
         assertNotNull("the rest of the batch still inserted", repository.getMessageById("fresh"))
+    }
+
+    /**
+     * Audit finding C11 (write path): converting a campaign calls gson.toJson on its raw
+     * audience/frequency/trigger. A deeply nested audience recurses until StackOverflowError
+     * (an Error, not an Exception), which on the repository executor would escape and crash
+     * the host. The per-campaign guard must drop only the pathological campaign and keep the
+     * rest, and the write must still complete.
+     */
+    @Test
+    fun replaceAllMessages_dropsCampaignWithDeeplyNestedAudience_keepsOthers_noCrash() {
+        // Build a very deep nested array iteratively (no recursion at construction time);
+        // gson.toJson walking it recurses once per level until it overflows the stack. The
+        // depth is well past any normal thread stack so the overflow is deterministic across
+        // JVM/device stack sizes.
+        var deep: JsonElement = JsonArray()
+        repeat(200_000) { val a = JsonArray(); a.add(deep); deep = a }
+        val bad = IAMMessageResponse(
+            "bad", IAMPosition.CENTER, "<html></html>", 0L, false,
+            emptyMap(), null, null, 1, deep, null,
+            IAMTriggerCondition("auto", null, null)
+        )
+
+        val latch = CountDownLatch(1)
+        repository.replaceAllMessages(listOf(bad, campaign("good"))) { latch.countDown() }
+        assertTrue("write must complete, not hang or crash", latch.await(15, TimeUnit.SECONDS))
+
+        assertNull("the pathological campaign is dropped", repository.getMessageById("bad"))
+        assertNotNull("other campaigns in the batch survive", repository.getMessageById("good"))
     }
 
     @Test
@@ -377,6 +408,40 @@ class IAMRepositoryTest {
         assertEquals(0, repository.getDisplayCount("nope"))
         assertEquals(0L, repository.getLastDisplayTimestamp("nope"))
         assertTrue(repository.getMessagesByTriggerEvent("nope").isEmpty())
+    }
+
+
+    /**
+     * Audit H11: one oversized row breaks reading every campaign (Android reads a row through a
+     * ~2 MB CursorWindow), so a campaign over the stored-size cap is dropped at ingest while the
+     * others in the batch are kept.
+     */
+    @Test
+    fun replaceAllMessages_dropsOversizedCampaign_keepsOthers() {
+        val huge = IAMMessageResponse(
+            "huge", IAMPosition.CENTER, "x".repeat(IAMRepository.MAX_ROW_BYTES + 1), 0L, false,
+            emptyMap(), null, null, 1, null, null,
+            IAMTriggerCondition("auto", null, null)
+        )
+        val latch = CountDownLatch(1)
+        repository.replaceAllMessages(listOf(huge, campaign("normal"))) { latch.countDown() }
+        assertTrue(latch.await(15, TimeUnit.SECONDS))
+
+        assertNull("an oversized campaign is not stored", repository.getMessageById("huge"))
+        assertNotNull("a normal campaign in the same batch is stored", repository.getMessageById("normal"))
+    }
+
+    @Test
+    fun replaceAllMessages_campaignJustUnderTheCap_isStored() {
+        val ok = IAMMessageResponse(
+            "big_ok", IAMPosition.CENTER, "x".repeat(IAMRepository.MAX_ROW_BYTES - 5_000), 0L, false,
+            emptyMap(), null, null, 1, null, null,
+            IAMTriggerCondition("auto", null, null)
+        )
+        val latch = CountDownLatch(1)
+        repository.replaceAllMessages(listOf(ok)) { latch.countDown() }
+        assertTrue(latch.await(15, TimeUnit.SECONDS))
+        assertNotNull("a large but in-limit campaign is stored", repository.getMessageById("big_ok"))
     }
 
 }

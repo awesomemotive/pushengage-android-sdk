@@ -2,7 +2,6 @@ package com.pushengage.pushengage.servicehandling
 
 import android.app.NotificationManager
 import android.content.Context
-import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import com.google.gson.Gson
@@ -12,7 +11,8 @@ import com.pushengage.pushengage.PushEngage
 import com.pushengage.pushengage.R
 import com.pushengage.pushengage.RestClient.RestClient
 import com.pushengage.pushengage.helper.PEConstants
-import com.pushengage.pushengage.helper.PELogger
+import com.pushengage.pushengage.logging.PELog
+import com.pushengage.pushengage.logging.PESubsystem
 import com.pushengage.pushengage.helper.PEPrefs
 import com.pushengage.pushengage.helper.PEUtilities
 import com.pushengage.pushengage.model.payload.FCMPayloadModel
@@ -88,30 +88,43 @@ internal class PEServiceHandler(private val context: Context,
         val channelResponseCall = RestClient.getBackendCdnClient(context).getChannelInfo(pePrefs.siteKey, channelId)
         channelResponseCall.enqueue(object : Callback<ChannelResponseModel> {
             override fun onResponse(call: Call<ChannelResponseModel>, response: Response<ChannelResponseModel>) {
-                if (response.isSuccessful) {
-                    val channelResponse = response.body()
-                    PELogger.debug("Channel Information: ${channelResponse?.data?.options?.importance}")
+                // This callback runs on the host's main thread. A 2xx body may be empty
+                // (HTTP 204 -> null body) or lack channel_id; building the Room row from it
+                // used to produce a null @NonNull primary key, and the insert threw
+                // SQLiteConstraintException, crashing the host app on every push with this
+                // channel. Validate first, and contain any failure by falling back to the
+                // default channel instead of throwing out of the callback.
+                val data = response.body()?.data
+                if (!response.isSuccessful || data == null) {
+                    completion(true)
+                    return
+                }
+                try {
+                    PELog.v(PESubsystem.NOTIFICATION) { "Channel Information: ${data.options?.importance}" }
+                    // Key the row by the requested channelId, never the server-returned id:
+                    // a mismatch stored the row under a different key, so getChannel(ci) stayed
+                    // null and every push re-fetched and fell back to the default channel.
                     val channelEntity = ChannelEntity(
-                            channelResponse?.data?.channelId?.toString(),
-                            channelResponse?.data?.channelName ?: "",
-                            channelResponse?.data?.channelDescription ?: "",
-                            channelResponse?.data?.groupId?.toString() ?: "",
-                            channelResponse?.data?.groupName ?: "",
-                            channelResponse?.data?.options?.importance ?: "",
-                            channelResponse?.data?.options?.sound ?: "",
-                            channelResponse?.data?.options?.soundFile ?: "",
-                            channelResponse?.data?.options?.vibration ?: "",
-                            channelResponse?.data?.options?.vibrationPattern?.toString() ?: "",
-                            channelResponse?.data?.options?.ledColor ?: "",
-                            channelResponse?.data?.options?.ledColorCode ?: "",
+                            channelId,
+                            data.channelName ?: "",
+                            data.channelDescription ?: "",
+                            data.groupId?.toString() ?: "",
+                            data.groupName ?: "",
+                            data.options?.importance ?: "",
+                            data.options?.sound ?: "",
+                            data.options?.soundFile ?: "",
+                            data.options?.vibration ?: "",
+                            data.options?.vibrationPattern?.toString() ?: "",
+                            data.options?.ledColor ?: "",
+                            data.options?.ledColorCode ?: "",
                             "",
-                            channelResponse?.data?.options?.badges ?: false,
-                            channelResponse?.data?.options?.lockScreen ?: ""
+                            data.options?.badges ?: false,
+                            data.options?.lockScreen ?: ""
                     )
-
                     daoInterface.insert(channelEntity)
                     completion(false)
-                } else {
+                } catch (e: Exception) {
+                    PELog.wOnce(PESubsystem.NOTIFICATION, "channel-store", e) { "Could not store the settings of notification channel '$channelId'; its pushes use the default channel" }
                     completion(true)
                 }
             }
@@ -137,17 +150,20 @@ internal class PEServiceHandler(private val context: Context,
             override fun onResponse(call: Call<NetworkResponse>, response: Response<NetworkResponse>) {
                 if (response.isSuccessful) {
                     val genericResponse = response.body()
-                    PELogger.debug("Notification View API Success")
+                    PELog.v(PESubsystem.NOTIFICATION) { "Notification View API Success" }
                 } else {
                     if (!isRetry) {
                         Timer().schedule(object : TimerTask() {
                             override fun run() {
-                                trackNotificationViewed(tag, true)
+                                // An uncaught throw here dies on the Timer thread and crashes
+                                // the host; contain the retry.
+                                try { trackNotificationViewed(tag, true) }
+                                catch (e: Throwable) { PELog.d(PESubsystem.NOTIFICATION, e) { "trackNotificationViewed retry failed" } }
                             }
                         }, PEConstants.RETRY_DELAY.toLong())
                     } else {
                         handleErrorResponse(tag, gson.toJson(response.body()), PEConstants.VIEW_COUNT_TRACKING_FAILED)
-                        PELogger.debug("Notification View API Failure")
+                        PELog.d(PESubsystem.NOTIFICATION) { "Notification View API Failure: HTTP ${response.code()}" }
                     }
                 }
             }
@@ -156,12 +172,13 @@ internal class PEServiceHandler(private val context: Context,
                 if (!isRetry) {
                     Timer().schedule(object : TimerTask() {
                         override fun run() {
-                            trackNotificationViewed(tag, true)
+                            try { trackNotificationViewed(tag, true) }
+                            catch (e: Throwable) { PELog.d(PESubsystem.NOTIFICATION, e) { "trackNotificationViewed retry failed" } }
                         }
                     }, PEConstants.RETRY_DELAY.toLong())
                 } else {
                     handleErrorResponse(tag, t.message, PEConstants.VIEW_COUNT_TRACKING_FAILED)
-                    PELogger.debug("Notification View API Failure")
+                    PELog.d(PESubsystem.NOTIFICATION, t) { "Notification View API Failure" }
                 }
             }
         })
@@ -212,7 +229,7 @@ internal class PEServiceHandler(private val context: Context,
                 }
                 sendNotification(payloadPOJO, true)
             } catch (e: Exception) {
-                PELogger.error("Notification View API Failure", e)
+                PELog.wOnce(PESubsystem.NOTIFICATION, "sponsored-process", e) { "Could not process a fetched sponsored push payload; that notification is not shown" }
             }
         }
     }
@@ -223,7 +240,8 @@ internal class PEServiceHandler(private val context: Context,
                               sendNotification: (payload: FCMPayloadModel, isSponsored: Boolean)->Unit) {
         Timer().schedule(object : TimerTask() {
             override fun run() {
-                getSponsoredNotificationInfo(fetchRequest, channelId, id, true, sendNotification)
+                try { getSponsoredNotificationInfo(fetchRequest, channelId, id, true, sendNotification) }
+                catch (e: Throwable) { PELog.wOnce(PESubsystem.NOTIFICATION, "sponsored-retry", e) { "Retrying the sponsored push fetch failed; that notification is not shown" } }
             }
         }, PEConstants.RETRY_DELAY.toLong())
     }
@@ -245,12 +263,12 @@ internal class PEServiceHandler(private val context: Context,
                 if(response.isSuccessful) {
                     pePrefs.setIsNotificationDisabled(updateSubscriberStatusRequest.isUnSubscribed)
                 } else {
-                    PELogger.debug("Update Subscriber Status API Failure")
+                    PELog.d(PESubsystem.SUBSCRIBE) { "Update Subscriber Status API Failure: HTTP ${response.code()}" }
                 }
             }
 
             override fun onFailure(call: Call<NetworkResponse?>, t: Throwable) {
-                PELogger.debug("Update Subscriber Status API Failure")
+                PELog.d(PESubsystem.SUBSCRIBE, t) { "Update Subscriber Status API Failure" }
             }
         })
     }

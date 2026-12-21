@@ -1,12 +1,14 @@
 package com.pushengage.pushengage.iam.sync
 
+import org.junit.Assert.assertFalse
+import com.pushengage.pushengage.logging.PELog
+import android.content.pm.ApplicationInfo
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.ListenableWorker
 import androidx.work.WorkerParameters
 import com.pushengage.pushengage.iam.IAMTestDb
 import com.pushengage.pushengage.Database.PERoomDatabase
-import com.pushengage.pushengage.helper.PELogger
 import com.pushengage.pushengage.helper.PEPrefs
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -38,7 +40,7 @@ class IAMSyncWorkerTest {
 
     @Before
     fun setUp() {
-        PELogger.enableLogging(false)
+        PELog.resetForTest()
         context = ApplicationProvider.getApplicationContext()
         context.getSharedPreferences("PushEngage", Context.MODE_PRIVATE).edit().clear().commit()
         server = MockWebServer()
@@ -49,6 +51,7 @@ class IAMSyncWorkerTest {
     @After
     fun tearDown() {
         server.shutdown()
+        PELog.resetForTest()
     }
 
     @Test
@@ -68,6 +71,21 @@ class IAMSyncWorkerTest {
         val worker = IAMSyncWorker(context, mock(WorkerParameters::class.java))
 
         assertEquals(ListenableWorker.Result.success(), worker.doWork())
+    }
+
+    @Test
+    fun doWork_initialisesPELog_soADebuggableAppGetsItsDebugDefault() {
+        // WorkManager can run the worker in a process where Builder.build() never ran.
+        context.applicationInfo.flags = context.applicationInfo.flags or ApplicationInfo.FLAG_DEBUGGABLE
+        PELog.resetForTest()
+        assertFalse(PELog.isDebuggableApp)
+        prefs.siteKey = "" // returns right after PELog.init
+        try {
+            IAMSyncWorker(context, mock(WorkerParameters::class.java)).doWork()
+            assertTrue(PELog.isDebuggableApp)
+        } finally {
+            PELog.resetForTest()
+        }
     }
 
     @Test

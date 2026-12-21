@@ -5,7 +5,6 @@ import androidx.annotation.RestrictTo;
 import android.app.Activity;
 import android.content.Context;
 
-import com.pushengage.pushengage.helper.PELogger;
 import com.pushengage.pushengage.iam.display.IAMDisplayManager;
 import com.pushengage.pushengage.iam.display.IAMDisplayManagerImpl;
 import com.pushengage.pushengage.iam.model.IAMMessage;
@@ -22,6 +21,9 @@ import com.pushengage.pushengage.iam.util.IAMScalarString;
 import com.pushengage.pushengage.helper.PEConstants;
 import com.pushengage.pushengage.helper.PEPrefs;
 import com.pushengage.pushengage.PushEngage;
+import com.pushengage.pushengage.logging.PELog;
+import com.pushengage.pushengage.logging.PELogLevel;
+import com.pushengage.pushengage.logging.PESubsystem;
 import com.pushengage.pushengage.Callbacks.PushEngageResponseCallback;
 
 import android.os.SystemClock;
@@ -145,22 +147,22 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
     @Override
     public void onMessageAvailable(IAMMessage message) {
         if (message == null) {
-            PELogger.debug("onMessageAvailable: Received null message");
+            PELog.v(PESubsystem.IAM, "onMessageAvailable: Received null message"); // the queue drained: normal
             return;
         }
 
         if (isPaused) {
-            PELogger.debug("onMessageAvailable: Controller is paused, ignoring message: " + message.id);
+            PELog.d(PESubsystem.IAM, "onMessageAvailable: Controller is paused, ignoring message: " + message.id);
             return;
         }
 
         Activity activity = currentActivityRef != null ? currentActivityRef.get() : null;
         if (activity == null) {
-            PELogger.debug("onMessageAvailable: No current activity available to display message: " + message.id);
+            PELog.d(PESubsystem.IAM, "onMessageAvailable: No current activity available to display message: " + message.id);
             return;
         }
 
-        PELogger.debug("onMessageAvailable: Received message " + message.id +
+        PELog.v(PESubsystem.IAM, "onMessageAvailable: Received message " + message.id +
                 " for display in activity " + activity.getClass().getSimpleName());
 
         // Display the message in the current activity if we have one. The
@@ -180,30 +182,36 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
             // activity to resume re-drives it (see updateCurrentActivity). Completing
             // it here would skip a message that was never shown.
             if (IAMDisplayManagerImpl.isActivityGone(activity)) {
-                PELogger.debug("onMessageAvailable: activity went away before display of " + message.id
+                PELog.d(PESubsystem.IAM, "onMessageAvailable: activity went away before display of " + message.id
                         + " — leaving it queued for the next screen");
                 return;
             }
             boolean displayed = displayMessage(message.id, activity);
-            PELogger.debug("onMessageAvailable: Message " + message.id +
+            PELog.v(PESubsystem.IAM, "onMessageAvailable: Message " + message.id +
                     (displayed ? " successfully displayed" : " failed to display"));
         });
     }
 
+    /**
+     * Synchronized: the isInitialized check-then-set below is not atomic, and since IAM
+     * init moved out of INIT_LOCK (it logs, so it runs as a build() report) two concurrent
+     * Builder.build() calls each run it. The second waits for the first and then returns
+     * at "already initialized".
+     */
     @Override
-    public void initialize(Context context, PEPrefs prefs) {
+    public synchronized void initialize(Context context, PEPrefs prefs) {
         if (context == null) {
-            PELogger.error("Context cannot be null");
+            PELog.d(PESubsystem.IAM, "Context cannot be null");
             return;
         }
 
         if (prefs == null) {
-            PELogger.error("PEPrefs cannot be null");
+            PELog.d(PESubsystem.IAM, "PEPrefs cannot be null");
             return;
         }
 
         if (isInitialized) {
-            PELogger.debug("IAM Controller already initialized");
+            PELog.d(PESubsystem.IAM, "IAM Controller already initialized");
             return;
         }
 
@@ -251,7 +259,7 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
             // fresh campaigns and then shows — see resume().
             syncManager.schedulePeriodicSync(siteKey);
         } else {
-            PELogger.debug("IAM sync skipped: no App ID configured yet");
+            PELog.d(PESubsystem.IAM, "IAM sync skipped: no App ID configured yet");
         }
 
         // Drop analytics events the backend has already acknowledged. Display
@@ -259,18 +267,18 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
         repository.pruneSyncedAnalyticsEvents();
 
         isInitialized = true;
-        PELogger.debug("IAMController initialized successfully");
+        PELog.d(PESubsystem.IAM, "IAMController initialized successfully");
 
         // Log IAM database summary — a debugging aid only. It reads every IAM
         // table and concatenates ALL stored campaign HTML, and initialize()
-        // runs on the main thread (Application.onCreate via the PushEngage
-        // constructor), so it must never run unconditionally or on this
-        // thread: gate it on the host's opt-in logging flag and compute it on
-        // the background executor.
-        if (PELogger.isLoggingEnabled()) {
+        // runs on the main thread (Application.onCreate via PushEngage.Builder.build()),
+        // so it must never run unconditionally or on this thread: gate it on
+        // VERBOSE (never a default level, in any build; the text is redacted like
+        // every line) and compute it on the background executor.
+        if (PELog.isEnabled(PELogLevel.VERBOSE)) {
             backgroundExecutor.execute(() -> {
                 String databaseSummary = repository.getDatabaseSummary();
-                PELogger.debug("IAM Database Summary on Initialization:\n" + databaseSummary);
+                PELog.v(PESubsystem.IAM, "IAM Database Summary on Initialization:\n" + databaseSummary);
             });
         }
 
@@ -296,7 +304,7 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
         // Application.onCreate(), before any activity exists.
         android.app.Application app = (android.app.Application) this.context.getApplicationContext();
         IAMConfigurationManager.getInstance().initialize(app, (IAMDisplayManagerImpl) this.displayManager);
-        PELogger.debug("IAM Configuration Manager initialized for automatic activity tracking");
+        PELog.v(PESubsystem.IAM, "IAM Configuration Manager initialized for automatic activity tracking");
     }
 
     @Override
@@ -307,24 +315,24 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
     @Override
     public void processTrigger(String triggerEvent, Map<String, String> parameters) {
         if (context == null || repository == null) {
-            PELogger.error("IAM Controller not initialized");
+            PELog.d(PESubsystem.IAM, "IAM Controller not initialized");
             return;
         }
 
         if (isPaused) {
-            PELogger.debug("IAM Controller is paused, ignoring trigger: " + triggerEvent);
+            PELog.d(PESubsystem.IAM, "IAM Controller is paused, ignoring trigger: " + triggerEvent);
             return;
         }
 
         backgroundExecutor.execute(() -> {
             try {
-                PELogger.debug("Processing IAM trigger: " + triggerEvent);
+                PELog.d(PESubsystem.IAM, "Processing IAM trigger: " + triggerEvent);
 
                 // Get messages for this trigger
                 List<IAMMessage> messages = repository.getMessagesByTriggerEvent(triggerEvent);
 
                 if (messages.isEmpty()) {
-                    PELogger.debug("No messages found for trigger: " + triggerEvent);
+                    PELog.d(PESubsystem.IAM, "No messages found for trigger: " + triggerEvent);
                     return;
                 }
 
@@ -342,7 +350,9 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
                 messages = matched;
                 enqueueEligibleMessages(messages, parameters, triggerEvent);
             } catch (Exception e) {
-                PELogger.error("Error processing IAM trigger: " + e.getMessage(), e);
+                // Catch-all: the trigger is dropped and nothing shows for it.
+                PELog.wOnce(PESubsystem.IAM, "iam-trigger", "Could not process the in-app message trigger '" + triggerEvent
+                        + "'; no message is shown for it", e);
             }
         });
     }
@@ -396,7 +406,7 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
         // flips for billing and plan reasons, so it is expected to go off and on
         // again, and data deleted on the way down does not come back on the way up.
         if (!isIamEnabledForSite()) {
-            PELogger.debug("IAM is not active for this site — not enqueueing for: " + label);
+            PELog.d(PESubsystem.IAM, "IAM is not active for this site — not enqueueing for: " + label);
             return;
         }
 
@@ -413,7 +423,7 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
             // would be wrong both ways — a positive operator would hide it from every
             // new install, and a negative one would show it to everyone.
             if (rulesEngine.requiresUnavailableSubscriberState(message)) {
-                PELogger.debug("Deferring message " + message.id
+                PELog.v(PESubsystem.IAM, "Deferring message " + message.id
                         + ": audience needs subscriber data that has not been fetched yet");
                 continue;
             }
@@ -422,9 +432,11 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
             }
         }
 
-        PELogger.debug("Found " + eligibleMessages.size() + " eligible messages for: " + label);
-        for (IAMMessage message : eligibleMessages) {
-            PELogger.debug("Eligible message: " + message.id + ", priority: " + message.priority);
+        PELog.d(PESubsystem.IAM, "Found " + eligibleMessages.size() + " eligible messages for: " + label);
+        if (PELog.isEnabled(PELogLevel.VERBOSE)) {
+            for (IAMMessage message : eligibleMessages) {
+                PELog.v(PESubsystem.IAM, "Eligible message: " + message.id + ", priority: " + message.priority);
+            }
         }
 
         if (queueManager == null || eligibleMessages.isEmpty()) {
@@ -433,7 +445,7 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
 
         if (!applyTriggerDelay) {
             int added = queueManager.addMessages(eligibleMessages);
-            PELogger.debug("Added " + added + " messages to the queue");
+            PELog.v(PESubsystem.IAM, "Added " + added + " messages to the queue");
             return;
         }
 
@@ -452,7 +464,7 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
 
         if (!immediate.isEmpty()) {
             int added = queueManager.addMessages(immediate);
-            PELogger.debug("Added " + added + " messages to the queue");
+            PELog.v(PESubsystem.IAM, "Added " + added + " messages to the queue");
         }
     }
 
@@ -470,13 +482,13 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
 
         IAMMessage message = repository.getMessageById(messageId);
         if (message == null) {
-            PELogger.debug("IAM delay: message " + messageId + " no longer exists — not queueing");
+            PELog.d(PESubsystem.IAM, "IAM delay: message " + messageId + " no longer exists — not queueing");
             return;
         }
 
         if (rulesEngine.requiresUnavailableSubscriberState(message)
                 || !rulesEngine.isEligibleForDisplay(message)) {
-            PELogger.debug("IAM delay: message " + messageId + " no longer eligible — not queueing");
+            PELog.d(PESubsystem.IAM, "IAM delay: message " + messageId + " no longer eligible — not queueing");
             return;
         }
 
@@ -498,7 +510,9 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
         try {
             delaySeconds = new JSONObject(message.triggerJson).optLong("delay", 0L);
         } catch (JSONException e) {
-            PELogger.error("Error reading trigger delay for message " + message.id + ": " + e.getMessage());
+            // Server contract: the campaign then shows without its delay.
+            PELog.wOnceInDebug(PESubsystem.IAM, "iam-trigger-delay-json", "Campaign " + message.id
+                    + " has an unreadable trigger; showing it without its delay", e);
             return 0L;
         }
 
@@ -527,21 +541,21 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
     @Override
     public boolean displayMessage(String messageId, Activity activity) {
         if (context == null || repository == null || displayManager == null) {
-            PELogger.error("IAM Controller not fully initialized");
+            PELog.d(PESubsystem.IAM, "IAM Controller not fully initialized");
             return false;
         }
 
         if (messageId == null || messageId.isEmpty()) {
-            PELogger.error("Invalid message ID");
+            PELog.d(PESubsystem.IAM, "Invalid message ID");
             return false;
         }
 
         if (activity == null) {
-            PELogger.error("Cannot display message in null activity");
+            PELog.d(PESubsystem.IAM, "Cannot display message in null activity");
             return false;
         }
 
-        PELogger.debug("Preparing to display message: " + messageId);
+        PELog.v(PESubsystem.IAM, "Preparing to display message: " + messageId);
 
         // A rotation/activity change re-drives this method for the message that
         // is ALREADY on screen (updateCurrentActivity re-displays the queue's
@@ -554,7 +568,7 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
         // main-thread lifecycle callbacks, and it needs no database access.
         if (displayManager instanceof IAMDisplayManagerImpl
                 && messageId.equals(((IAMDisplayManagerImpl) displayManager).getDisplayingMessageId())) {
-            PELogger.debug("Message " + messageId + " already on screen — re-attach if needed, no re-count");
+            PELog.v(PESubsystem.IAM, "Message " + messageId + " already on screen — re-attach if needed, no re-count");
             ((IAMDisplayManagerImpl) displayManager).reattachIfNotHostedBy(activity);
             return true;
         }
@@ -562,7 +576,7 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
         // Fetch the message from repository
         IAMMessage message = repository.getMessageById(messageId);
         if (message == null) {
-            PELogger.error("Message not found: " + messageId);
+            PELog.d(PESubsystem.IAM, "Message not found: " + messageId);
             return false;
         }
 
@@ -575,7 +589,7 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
         // records a fresh impression.
         long impressionId = -1;
         if (!messageId.equals(impressionRecordedMessageId)) {
-            PELogger.debug("Recording impression for message: " + messageId);
+            PELog.v(PESubsystem.IAM, "Recording impression for message: " + messageId);
             impressionId = recordMessageImpression(messageId);
             impressionRecordedMessageId = messageId;
 
@@ -584,7 +598,7 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
                 ((IAMDisplayManagerImpl) displayManager).setCurrentDisplayRecordId(impressionId);
             }
         } else {
-            PELogger.debug("Skipping impression recording - already recorded for this display session");
+            PELog.v(PESubsystem.IAM, "Skipping impression recording - already recorded for this display session");
         }
 
         // Wire the completion listener BEFORE the display attempt so it is in
@@ -593,7 +607,7 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
         // next message exactly once.
         if (displayManager instanceof IAMDisplayManagerImpl) {
             ((IAMDisplayManagerImpl) displayManager).setMessageCompletionListener(() -> {
-                PELogger.debug("Message " + messageId + " dismissed or completed, processing next message");
+                PELog.d(PESubsystem.IAM, "Message " + messageId + " dismissed or completed, processing next message");
                 impressionRecordedMessageId = null;
                 if (queueManager != null) {
                     queueManager.markCurrentMessageComplete();
@@ -606,12 +620,12 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
         boolean displayed = displayManager.displayMessage(message, activity);
 
         if (!displayed) {
-            PELogger.debug("Failed to display message: " + messageId + ", marking as complete");
+            PELog.d(PESubsystem.IAM, "Failed to display message: " + messageId + ", marking as complete");
             if (queueManager != null) {
                 queueManager.markCurrentMessageComplete();
             }
         } else {
-            PELogger.debug("Message accepted for display: " + messageId);
+            PELog.d(PESubsystem.IAM, "Message accepted for display: " + messageId);
         }
 
         return displayed;
@@ -626,23 +640,23 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
     @Override
     public void saveMessages(List<IAMMessageResponse> messages) {
         if (context == null || repository == null) {
-            PELogger.error("IAM Controller not initialized");
+            PELog.d(PESubsystem.IAM, "IAM Controller not initialized");
             return;
         }
 
         if (messages == null || messages.isEmpty()) {
-            PELogger.debug("No messages to save");
+            PELog.v(PESubsystem.IAM, "No messages to save");
             return;
         }
 
-        PELogger.debug("Saving " + messages.size() + " IAM messages");
+        PELog.v(PESubsystem.IAM, "Saving " + messages.size() + " IAM messages");
         repository.saveMessages(messages);
     }
 
     @Override
     public boolean hasActiveMessages() {
         if (context == null || repository == null) {
-            PELogger.error("IAM Controller not initialized");
+            PELog.d(PESubsystem.IAM, "IAM Controller not initialized");
             return false;
         }
 
@@ -671,7 +685,7 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
 
         syncExecutor.execute(() -> {
             try {
-                PELogger.debug("Syncing IAM messages for App ID: " + siteKey);
+                PELog.d(PESubsystem.IAM, "Syncing IAM messages for App ID: " + siteKey);
 
                 // Create CountDownLatch to wait for sync completion
                 CountDownLatch syncLatch = new CountDownLatch(1);
@@ -690,19 +704,19 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
                 try {
                     completed = syncLatch.await(30, TimeUnit.SECONDS);
                 } catch (InterruptedException e) {
-                    PELogger.error("Sync interrupted: " + e.getMessage(), e);
+                    PELog.d(PESubsystem.IAM, "IAM sync wait interrupted", e);
                 }
 
                 // Handle timeout or completion
                 if (!completed) {
-                    PELogger.error("Sync timed out after 30 seconds");
+                    PELog.d(PESubsystem.IAM, "Sync timed out after 30 seconds");
                     if (callback != null) {
                         callback.onComplete(false);
                     }
                     return;
                 }
 
-                PELogger.debug("Sync completed with result: " + result[0]);
+                PELog.d(PESubsystem.IAM, "Sync completed with result: " + result[0]);
 
                 // Report unreported analytics if sync was successful
                 if (result[0]) {
@@ -712,8 +726,12 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
                 if (callback != null) {
                     callback.onComplete(result[0]);
                 }
-            } catch (Exception e) {
-                PELogger.error("Error during sync: " + e.getMessage(), e);
+            } catch (Throwable e) {
+                // Throwable, not Exception: this executor task deserializes campaign JSON,
+                // which can overflow the stack (StackOverflowError) on a deeply nested
+                // response. An uncaught Error on this worker thread would kill the host, so
+                // contain it and report the sync as failed.
+                PELog.wOnce(PESubsystem.IAM, "iam-sync", "In-app message sync failed; the stored campaigns are used", e);
                 if (callback != null) {
                     callback.onComplete(false);
                 }
@@ -739,7 +757,7 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
 
     @Override
     public void pause() {
-        PELogger.debug("Pausing IAM Controller");
+        PELog.v(PESubsystem.IAM, "Pausing IAM Controller");
         isPaused = true;
 
         // Pause queue processing when app goes to background
@@ -756,7 +774,7 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
 
     @Override
     public void resume() {
-        PELogger.debug("Resuming IAM Controller");
+        PELog.v(PESubsystem.IAM, "Resuming IAM Controller");
         isPaused = false;
 
         // Resume queue processing when app comes to foreground
@@ -786,7 +804,7 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
             // background and was skipped. This is still that same pass, not a
             // second one, so it does not re-fire app-open on every return.
             autoTriggerPassDeferred = false;
-            PELogger.debug("Replaying the app-open auto-trigger pass deferred while backgrounded");
+            PELog.d(PESubsystem.IAM, "Replaying the app-open auto-trigger pass deferred while backgrounded");
             processAutoTriggers();
         }
     }
@@ -802,9 +820,9 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
         // Stamp the app-open instant BEFORE the sync: trigger.delay counts
         // from here, so sync time is absorbed by the delay instead of added to it.
         appOpenElapsedRealtime = SystemClock.elapsedRealtime();
-        PELogger.debug("App open — syncing fresh campaigns before evaluating auto-triggers");
+        PELog.d(PESubsystem.IAM, "App open — syncing fresh campaigns before evaluating auto-triggers");
         syncMessages(success -> {
-            PELogger.debug("App-open sync " + (success ? "succeeded — evaluating on fresh data"
+            PELog.d(PESubsystem.IAM, "App-open sync " + (success ? "succeeded — evaluating on fresh data"
                     : "failed — falling back to existing data"));
             // Subscriber-backed audience data (segments, attributes, geo) is refreshed
             // BEFORE evaluating, so segment-targeted campaigns can match on this pass.
@@ -831,7 +849,7 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
         // prefs are installed at that moment — a request nobody asked for, under an
         // identity that need not even be this controller's.
         if (!isInitialized) {
-            PELogger.debug("IAM: controller shut down — skipping subscriber-state fetch");
+            PELog.d(PESubsystem.IAM, "IAM: controller shut down — skipping subscriber-state fetch");
             return;
         }
 
@@ -846,7 +864,7 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
         if (prefs == null || prefs.getHash() == null || prefs.getHash().isEmpty()) {
             // No subscriber yet (no FCM token, or subscribe has not completed). Nothing
             // to fetch; audience conditions on subscriber-backed fields stay deferred.
-            PELogger.debug("IAM: no subscriber hash yet — skipping subscriber-state fetch");
+            PELog.d(PESubsystem.IAM, "IAM: no subscriber hash yet — skipping subscriber-state fetch");
             next.run();
             return;
         }
@@ -860,14 +878,15 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
                 try {
                     applySubscriberState(response);
                 } catch (Exception e) {
-                    PELogger.error("IAM: could not apply subscriber state: " + e.getMessage(), e);
+                    PELog.wOnce(PESubsystem.IAM, "iam-subscriber-state",
+                            "Could not apply the subscriber's segments and attributes; audience rules use the cached values", e);
                 }
                 next.run();
             }
 
             @Override
             public void onFailure(Integer errorCode, String message) {
-                PELogger.error("IAM: subscriber-state fetch failed (" + errorCode + " " + message
+                PELog.d(PESubsystem.IAM, "IAM: subscriber-state fetch failed (" + errorCode + " " + message
                         + ") — evaluating against the cached snapshot");
                 next.run();
             }
@@ -877,7 +896,9 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
     /** Maps the subscriber-details payload onto the audience field names. */
     private void applySubscriberState(Object response) {
         if (!(response instanceof Map)) {
-            PELogger.debug("IAM: unexpected subscriber-details payload — ignoring");
+            // Server contract: getSubscriberDetails always answers a map.
+            PELog.wOnceInDebug(PESubsystem.IAM, "iam-subscriber-state-shape",
+                    "Unexpected subscriber-details payload; audience rules use the cached values", null);
             return;
         }
         @SuppressWarnings("unchecked")
@@ -944,7 +965,7 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
         // by the resume that started the sync, so nothing re-ran the auto pass on
         // the way back. Remember the missed pass instead and retry it in resume().
         if (isPaused) {
-            PELogger.debug("Auto-trigger pass arrived while backgrounded — deferring to resume");
+            PELog.d(PESubsystem.IAM, "Auto-trigger pass arrived while backgrounded — deferring to resume");
             autoTriggerPassDeferred = true;
             return;
         }
@@ -952,7 +973,7 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
 
         backgroundExecutor.execute(() -> {
             try {
-                PELogger.debug("Processing auto triggers for in-app messages");
+                PELog.d(PESubsystem.IAM, "Processing auto triggers for in-app messages");
 
                 // Collect the auto-triggered messages. Auto triggers are selected by
                 // type alone — they carry no event to match,
@@ -965,12 +986,13 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
                     try {
                         JSONObject triggerJson = new JSONObject(message.triggerJson);
                         if ("auto".equals(triggerJson.optString("type"))) {
-                            PELogger.debug("Found auto trigger message: " + message.id);
+                            PELog.v(PESubsystem.IAM, "Found auto trigger message: " + message.id);
                             autoMessages.add(message);
                         }
                     } catch (JSONException e) {
-                        PELogger.error("Error parsing trigger JSON for message ID " +
-                                message.id + ": " + e.getMessage());
+                        // Server contract: this campaign is skipped on the app-open pass.
+                        PELog.wOnceInDebug(PESubsystem.IAM, "iam-trigger-json", "Campaign " + message.id
+                                + " has an unreadable trigger; it is not shown on app open", e);
                     }
                 }
 
@@ -980,7 +1002,8 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
                     enqueueEligibleMessages(autoMessages, null, "auto", true);
                 }
             } catch (Exception e) {
-                PELogger.error("Error processing auto triggers: " + e.getMessage(), e);
+                PELog.wOnce(PESubsystem.IAM, "iam-auto-triggers",
+                        "Could not evaluate the app-open in-app messages; app-open in-app messages may not be shown this time", e);
             }
         });
     }
@@ -991,7 +1014,7 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
      */
     @Override
     public void shutdown() {
-        PELogger.debug("Shutting down IAM Controller");
+        PELog.d(PESubsystem.IAM, "Shutting down IAM Controller");
         isPaused = true;
 
         // Stop the queues. Previously neither executor was ever shut down, so work
@@ -1015,7 +1038,7 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
         if (context != null) {
             android.app.Application app = (android.app.Application) context.getApplicationContext();
             IAMConfigurationManager.getInstance().cleanup(app);
-            PELogger.debug("IAM Configuration Manager cleaned up");
+            PELog.v(PESubsystem.IAM, "IAM Configuration Manager cleaned up");
         }
 
         // Clean up new components
@@ -1131,11 +1154,11 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
      */
     public void updateCurrentActivity(Activity activity) {
         if (activity == null) {
-            PELogger.debug("updateCurrentActivity: null activity provided");
+            PELog.d(PESubsystem.IAM, "updateCurrentActivity: null activity provided");
             return;
         }
 
-        PELogger.debug("updateCurrentActivity: Setting current activity to " + activity.getClass().getSimpleName());
+        PELog.v(PESubsystem.IAM, "updateCurrentActivity: Setting current activity to " + activity.getClass().getSimpleName());
         this.currentActivityRef = new java.lang.ref.WeakReference<>(activity);
 
         // Update the display manager with new activity context
@@ -1147,7 +1170,7 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
         if (queueManager != null && !isPaused) {
             IAMMessage currentQueueMessage = queueManager.getCurrentMessage();
             if (currentQueueMessage != null) {
-                PELogger.debug("updateCurrentActivity: Found pending message " + currentQueueMessage.id +
+                PELog.v(PESubsystem.IAM, "updateCurrentActivity: Found pending message " + currentQueueMessage.id +
                         " to display in new activity");
                 // This is a main-thread lifecycle callback. The on-screen
                 // re-drive (rotation/navigation) is pure view work and must
@@ -1160,17 +1183,17 @@ public class IAMControllerImpl implements IAMController, IAMMessageListener {
                                 ((IAMDisplayManagerImpl) displayManager).getDisplayingMessageId());
                 if (onScreenRedrive) {
                     boolean displayed = displayMessage(currentQueueMessage.id, activity);
-                    PELogger.debug("updateCurrentActivity: Pending message " + currentQueueMessage.id +
+                    PELog.v(PESubsystem.IAM, "updateCurrentActivity: Pending message " + currentQueueMessage.id +
                             (displayed ? " successfully displayed" : " failed to display"));
                 } else {
                     backgroundExecutor.execute(() -> {
                         boolean displayed = displayMessage(currentQueueMessage.id, activity);
-                        PELogger.debug("updateCurrentActivity: Pending message " + currentQueueMessage.id +
+                        PELog.v(PESubsystem.IAM, "updateCurrentActivity: Pending message " + currentQueueMessage.id +
                                 (displayed ? " successfully displayed" : " failed to display"));
                     });
                 }
             } else {
-                PELogger.debug("updateCurrentActivity: No pending message to display");
+                PELog.v(PESubsystem.IAM, "updateCurrentActivity: No pending message to display");
             }
         }
     }

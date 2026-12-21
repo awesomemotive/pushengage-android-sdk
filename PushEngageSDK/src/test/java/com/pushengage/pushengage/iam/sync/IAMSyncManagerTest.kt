@@ -63,12 +63,14 @@ class IAMSyncManagerTest {
     ) : IAMNetworkService {
         var reportedRecords: List<IAMDisplayRecord>? = null
         var reportedEvents: List<IAMAnalyticsEvent>? = null
+        var syncCalls = 0
 
         override fun syncCampaigns(
             siteKey: String,
             storedVersion: String?,
             callback: IAMNetworkCallback<IAMCampaignSyncResult>
         ) {
+            syncCalls++
             syncError?.let { callback.onError(it); return }
             callback.onSuccess(syncResult!!)
         }
@@ -452,5 +454,47 @@ class IAMSyncManagerTest {
         val service = ScriptedNetworkService(syncResult = IAMCampaignSyncResult.unchanged())
         IAMSyncManager(context, repository, service).reportAnalytics(emptyList())
         assertNull(service.reportedRecords)
+    }
+
+    // ------------------------------------------------------- periodic sync scheduling
+
+    @Test
+    fun `scheduling without an initialized WorkManager warns once with the fix`() {
+        // Robolectric does not run androidx.startup, so WorkManager is uninitialized here,
+        // as in a host app that removed its default initializer and provides no
+        // Configuration.Provider.
+        com.pushengage.pushengage.PushEngageTestSupport.resetWorkManager()
+        com.pushengage.pushengage.logging.PELog.resetForTest()
+        org.robolectric.shadows.ShadowLog.clear()
+        val manager = IAMSyncManager(context, repository, ScriptedNetworkService())
+        manager.schedulePeriodicSync("site-key-1")
+        manager.schedulePeriodicSync("site-key-1")
+
+        val warns = org.robolectric.shadows.ShadowLog.getLogs()
+            .filter { it.tag == "PushEngage" && it.type == android.util.Log.WARN && it.msg.startsWith("[IAM] Could not schedule") }
+        assertEquals(warns.map { it.msg }.toString(), 1, warns.size)
+        // Logcat prints each line of the message as its own entry.
+        val allWarnText = org.robolectric.shadows.ShadowLog.getLogs()
+            .filter { it.tag == "PushEngage" && it.type == android.util.Log.WARN }.joinToString("\n") { it.msg }
+        assertTrue(allWarnText, allWarnText.contains(
+            "Fix: WorkManager is not initialized: if you removed its default initializer, " +
+                "implement Configuration.Provider in your Application"))
+        com.pushengage.pushengage.logging.PELog.resetForTest()
+    }
+
+    @Test
+    fun `scheduling with an initialized WorkManager enqueues the work and prints no warning`() {
+        com.pushengage.pushengage.logging.PELog.resetForTest()
+        org.robolectric.shadows.ShadowLog.clear()
+        androidx.work.testing.WorkManagerTestInitHelper.initializeTestWorkManager(context)
+        IAMSyncManager(context, repository, ScriptedNetworkService()).schedulePeriodicSync("site-key-1")
+
+        val work = androidx.work.WorkManager.getInstance(context).getWorkInfosForUniqueWork("iam_periodic_sync").get()
+        assertEquals(1, work.size)
+        val warns = org.robolectric.shadows.ShadowLog.getLogs()
+            .filter { it.tag == "PushEngage" && it.type >= android.util.Log.WARN }
+        assertTrue(warns.map { it.msg }.toString(), warns.isEmpty())
+        com.pushengage.pushengage.logging.PELog.resetForTest()
+        com.pushengage.pushengage.PushEngageTestSupport.resetWorkManager()
     }
 }

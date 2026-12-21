@@ -93,7 +93,6 @@ Run a focused suite:
 - `ResponseModelSerializationTest` (12)
 - `PEConstantsTest` (11)
 - `PEEnumsTest` (15)
-- `PELoggerTest` (8)
 - `PEPrefsTest` (29)
 - `PEUtilitiesTest` (11)
 - `DatabaseEntityTest` (8)
@@ -117,7 +116,6 @@ Run a focused suite:
 | `core.PEFirebaseMessagingServiceTest` | 2 |
 | `core.PENotificationManagerTest` | 4 |
 | `helper.PEConstantsTest` | 11 |
-| `helper.PELoggerTest` | 8 |
 | `helper.PEPrefsTest` | 29 |
 | `helper.PEUtilitiesTest` | 11 |
 | `model.PEEnumsTest` | 15 |

@@ -6,12 +6,13 @@ import android.location.Geocoder;
 import android.net.ConnectivityManager;
 import android.net.NetworkInfo;
 import android.telephony.TelephonyManager;
-import android.util.Log;
 import androidx.annotation.NonNull;
 
 import com.pushengage.pushengage.PushEngage;
 import com.pushengage.pushengage.R;
 import com.pushengage.pushengage.RestClient.RestClient;
+import com.pushengage.pushengage.logging.PELog;
+import com.pushengage.pushengage.logging.PESubsystem;
 import com.pushengage.pushengage.model.request.ErrorLogRequest;
 import java.text.DateFormat;
 import java.text.SimpleDateFormat;
@@ -91,15 +92,15 @@ public class PEUtilities {
             @Override
             public void onResponse(@NonNull Call<ResponseBody> call, @NonNull Response<ResponseBody> response) {
                 if (response.code() < 400) {
-                    PELogger.debug("Error Logged successfully: " + log.getName());
+                    PELog.v(PESubsystem.NETWORK, "Error Logged successfully: " + log.getName());
                 } else {
-                    PELogger.debug("Failed to log the error: " + log.getName());
+                    PELog.v(PESubsystem.NETWORK, "Failed to log the error: " + log.getName());
                 }
             }
 
             @Override
             public void onFailure(@NonNull Call<ResponseBody> call, @NonNull Throwable t) {
-                PELogger.debug("Failed to log the error: " + log.getName());
+                PELog.v(PESubsystem.NETWORK, "Failed to log the error: " + log.getName());
             }
         });
     }

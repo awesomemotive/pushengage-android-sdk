@@ -1,5 +1,7 @@
 package com.pushengage.pushengage.Receiver
 
+import com.pushengage.pushengage.logging.PELog
+import android.content.pm.ApplicationInfo
 import android.content.Context
 import android.database.sqlite.SQLiteException
 import android.content.Intent
@@ -121,6 +123,21 @@ class NetworkChangeReceiverTest {
         receiver.onReceive(context, Intent("android.net.conn.CONNECTIVITY_CHANGE"))
 
         pushEngageStatic.verify({ PushEngage.subscribe() }, never())
+    }
+
+    @Test
+    fun onReceive_initialisesPELog_soADebuggableAppGetsItsDebugDefault() {
+        // The receiver can run in a process where Builder.build() never ran.
+        context.applicationInfo.flags = context.applicationInfo.flags or ApplicationInfo.FLAG_DEBUGGABLE
+        PELog.resetForTest()
+        assertFalse(PELog.isDebuggableApp)
+        setNetworkConnected(false)
+        try {
+            receiver.onReceive(context, Intent("android.net.conn.CONNECTIVITY_CHANGE"))
+            assertTrue(PELog.isDebuggableApp)
+        } finally {
+            PELog.resetForTest()
+        }
     }
 
     @Test

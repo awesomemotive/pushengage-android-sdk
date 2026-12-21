@@ -1,12 +1,13 @@
 package com.pushengage.pushengage.iam.analytics
 
 import android.content.Context
-import com.pushengage.pushengage.helper.PELogger
 import com.pushengage.pushengage.iam.model.IAMAnalyticsEventType
 import com.pushengage.pushengage.iam.network.IAMNetworkStateManager
 import com.pushengage.pushengage.iam.network.IAMNetworkStateObserver
 import com.pushengage.pushengage.iam.repository.IAMRepository
 import com.pushengage.pushengage.iam.sync.IAMSyncManager
+import com.pushengage.pushengage.logging.PELog
+import com.pushengage.pushengage.logging.PESubsystem
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -76,17 +77,17 @@ internal class IAMAnalyticsManager @JvmOverloads constructor(
             try {
                 val unsyncedRecords = repository.unsyncedDisplayRecords
                 if (unsyncedRecords.isNotEmpty()) {
-                    PELogger.debug("IAMAnalytics: Syncing ${unsyncedRecords.size} display records")
+                    PELog.v(PESubsystem.IAM) { "IAMAnalytics: Syncing ${unsyncedRecords.size} display records" }
                     syncManager.reportAnalytics(unsyncedRecords)
                 }
 
                 val analyticsEvents = repository.getUnsyncedAnalyticsEvents(BATCH_SIZE)
                 if (analyticsEvents.isNotEmpty()) {
-                    PELogger.debug("IAMAnalytics: Syncing ${analyticsEvents.size} analytics events")
+                    PELog.v(PESubsystem.IAM) { "IAMAnalytics: Syncing ${analyticsEvents.size} analytics events" }
                     syncManager.reportAnalyticsEvents(analyticsEvents)
                 }
             } catch (e: Exception) {
-                PELogger.error("IAMAnalytics: Error during analytics sync: ${e.message}", e)
+                PELog.d(PESubsystem.IAM, e) { "IAMAnalytics: analytics sync failed; retried on the next pass" }
             } finally {
                 repository.runAfterPendingWrites { isSyncing.set(false) }
             }
@@ -136,14 +137,14 @@ internal class IAMAnalyticsManager @JvmOverloads constructor(
      * @return the display-record id, or -1 when the local write failed
      */
     fun recordImpression(messageId: String): Long {
-        PELogger.debug("IAMAnalytics: Recording impression for message: $messageId")
+        PELog.v(PESubsystem.IAM) { "IAMAnalytics: Recording impression for message: $messageId" }
         
         // Create a new display record
         val recordId = repository.recordMessageDisplay(messageId)
         
         // If recording locally fails, return -1
         if (recordId == -1L) {
-            PELogger.error("IAMAnalytics: Failed to record impression for message: $messageId")
+            PELog.d(PESubsystem.IAM) { "IAMAnalytics: Failed to record impression for message: $messageId" }
             return -1
         }
         
@@ -194,7 +195,7 @@ internal class IAMAnalyticsManager @JvmOverloads constructor(
                     processPendingEvents()
                 }
             } catch (e: Exception) {
-                PELogger.error("IAMAnalytics: Failed to track ${type.name} event: ${e.message}", e)
+                PELog.d(PESubsystem.IAM, e) { "IAMAnalytics: Failed to track ${type.name} event" }
             }
         }
     }

@@ -6,7 +6,8 @@ import android.os.Handler
 import android.os.Looper
 import com.pushengage.pushengage.Callbacks.PushEngageNotificationOpenHandler
 import com.pushengage.pushengage.helper.PEConstants
-import com.pushengage.pushengage.helper.PELogger
+import com.pushengage.pushengage.logging.PELog
+import com.pushengage.pushengage.logging.PESubsystem
 import com.pushengage.pushengage.model.PENotificationOpenResult
 
 /**
@@ -36,7 +37,7 @@ internal object PENotificationOpenDispatcher {
         synchronized(lock) {
             if (pending.size >= MAX_PENDING) {
                 pending.removeFirst()
-                PELogger.debug("Notification open handler not set: dropped the oldest of $MAX_PENDING waiting taps")
+                PELog.d(PESubsystem.NOTIFICATION) { "Notification open handler not set: dropped the oldest of $MAX_PENDING waiting taps" }
             }
             pending.addLast(result)
         }
@@ -63,7 +64,9 @@ internal object PENotificationOpenDispatcher {
                 value.trim().equals("false", ignoreCase = true) -> false
                 value.trim().equals("true", ignoreCase = true) -> true
                 else -> {
-                    PELogger.debug("${PEConstants.AUTO_HANDLE_DEEPLINK_URL_META_DATA} is \"$value\", not true or false: the SDK opens links")
+                    PELog.wOnce(PESubsystem.NOTIFICATION, "auto-handle-deeplink-meta", null) {
+                        "${PEConstants.AUTO_HANDLE_DEEPLINK_URL_META_DATA} is \"$value\", not true or false: the SDK opens links"
+                    }
                     true
                 }
             }
@@ -87,7 +90,7 @@ internal object PENotificationOpenDispatcher {
             } catch (e: Exception) {
                 // The click is already being recorded and the app launched; an exception in the
                 // app's handler must not stop the taps queued behind it.
-                PELogger.error("Notification open handler threw", e)
+                PELog.wOnce(PESubsystem.NOTIFICATION, "notification-open-handler", e) { "Notification open handler threw" }
             }
         }
     }

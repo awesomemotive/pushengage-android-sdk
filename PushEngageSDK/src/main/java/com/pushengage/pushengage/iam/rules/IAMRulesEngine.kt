@@ -1,13 +1,14 @@
 package com.pushengage.pushengage.iam.rules
 
 import android.content.Context
-import com.pushengage.pushengage.helper.PELogger
 import com.pushengage.pushengage.iam.model.IAMFrequency
 import com.pushengage.pushengage.iam.model.IAMFrequencyType
 import com.pushengage.pushengage.iam.model.IAMMessage
 import com.pushengage.pushengage.iam.network.IAMJson
 import com.pushengage.pushengage.iam.repository.IAMRepository
 import com.pushengage.pushengage.iam.util.IAMScalarString
+import com.pushengage.pushengage.logging.PELog
+import com.pushengage.pushengage.logging.PESubsystem
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
@@ -37,27 +38,29 @@ internal class IAMRulesEngine(
      * @return true if the message is eligible, false otherwise
      */
     fun isEligibleForDisplay(message: IAMMessage): Boolean {
-        PELogger.debug("Checking eligibility for message ${message.id} with position ${message.position}")
+        PELog.v(PESubsystem.IAM) { "Checking eligibility for message ${message.id} with position ${message.position}" }
         
         // Check if message is valid based on dates
         if (!isMessageValid(message)) {
-            PELogger.debug("Message ${message.id} not valid based on date range: startDate=${message.startDate}, endDate=${message.endDate}, current=${Date()}")
+            PELog.v(PESubsystem.IAM) { "Message ${message.id} not valid based on date range: startDate=${message.startDate}, endDate=${message.endDate}, current=${Date()}" }
             return false
         }
 
         // Check frequency cap
         if (!checkFrequencyCap(message)) {
-            val displayCount = repository.getDisplayCount(message.id)
-            val lastDisplay = repository.getLastDisplayTimestamp(message.id)
-            val frequencyInfo = try {
-                if (!message.frequencyJson.isNullOrEmpty()) {
-                    "type=${JSONObject(message.frequencyJson).optString("type")}, " +
-                    "count=${JSONObject(message.frequencyJson).optInt("count", -1)}, " +
-                    "interval=${JSONObject(message.frequencyJson).optLong("interval", 0)}"
-                } else "null"
-            } catch (e: Exception) { "error parsing: ${e.message}" }
-            
-            PELogger.debug("Message ${message.id} excluded by frequency cap: displayCount=$displayCount, lastDisplay=$lastDisplay, frequency=$frequencyInfo")
+            // Inside the lambda: the two database reads run only when VERBOSE is on.
+            PELog.v(PESubsystem.IAM) {
+                val displayCount = repository.getDisplayCount(message.id)
+                val lastDisplay = repository.getLastDisplayTimestamp(message.id)
+                val frequencyInfo = try {
+                    if (!message.frequencyJson.isNullOrEmpty()) {
+                        "type=${JSONObject(message.frequencyJson).optString("type")}, " +
+                        "count=${JSONObject(message.frequencyJson).optInt("count", -1)}, " +
+                        "interval=${JSONObject(message.frequencyJson).optLong("interval", 0)}"
+                    } else "null"
+                } catch (e: Exception) { "error parsing: ${e.message}" }
+                "Message ${message.id} excluded by frequency cap: displayCount=$displayCount, lastDisplay=$lastDisplay, frequency=$frequencyInfo"
+            }
             return false
         }
 
@@ -68,18 +71,19 @@ internal class IAMRulesEngine(
             // the grouped shape landed it threw and logged "error parsing" for every
             // perfectly valid audience that simply did not match — misleading anyone
             // reading these logs.
-            val audienceInfo = try {
-                val fields = audienceFields(message.audienceJson)
-                if (fields.isEmpty()) "no criteria" else "fields=${fields.joinToString(",")}"
-            } catch (e: Exception) {
-                "unparseable: ${e.message}"
+            PELog.v(PESubsystem.IAM) {
+                val audienceInfo = try {
+                    val fields = audienceFields(message.audienceJson)
+                    if (fields.isEmpty()) "no criteria" else "fields=${fields.joinToString(",")}"
+                } catch (e: Exception) {
+                    "unparseable: ${e.message}"
+                }
+                "Message ${message.id} doesn't match audience criteria: $audienceInfo"
             }
-            
-            PELogger.debug("Message ${message.id} doesn't match audience criteria: $audienceInfo")
             return false
         }
 
-        PELogger.debug("Message ${message.id} is eligible for display")
+        PELog.v(PESubsystem.IAM) { "Message ${message.id} is eligible for display" }
         return true
     }
 
@@ -140,10 +144,10 @@ internal class IAMRulesEngine(
                     // became UNLIMITED — failing open, in the one place where the
                     // author explicitly asked for a limit. Fail closed instead.
                     val maxCount = frequency.count ?: run {
-                        PELogger.error(
-                            "Message ${message.id}: 'capped' frequency without a count — " +
-                                    "cannot honour the cap, so not eligible"
-                        )
+                        PELog.wOnceInDebug(PESubsystem.IAM, "iam-frequency-capped-count", null) {
+                            "Campaign ${message.id}: 'capped' frequency without a count — " +
+                                    "cannot honour the cap, so it is not shown"
+                        }
                         return false
                     }
                     if (displayCount >= maxCount) {
@@ -161,10 +165,10 @@ internal class IAMRulesEngine(
                     // cannot be applied, so fail closed. An explicit 0 or negative
                     // value is legal and means "no spacing" (unlimited).
                     val interval = frequency.interval ?: run {
-                        PELogger.error(
-                            "Message ${message.id}: 'recurring' frequency without an interval — " +
-                                    "cannot honour the spacing, so not eligible"
-                        )
+                        PELog.wOnceInDebug(PESubsystem.IAM, "iam-frequency-recurring-interval", null) {
+                            "Campaign ${message.id}: 'recurring' frequency without an interval — " +
+                                    "cannot honour the spacing, so it is not shown"
+                        }
                         return false
                     }
                     return hasIntervalElapsed(message.id, interval)
@@ -172,7 +176,9 @@ internal class IAMRulesEngine(
                 else -> return true  // Unknown type (valid JSON) — forward-compat, eligible
             }
         } catch (e: Exception) {
-            PELogger.error("Error checking frequency cap: ${e.message}", e)
+            PELog.wOnceInDebug(PESubsystem.IAM, "iam-frequency-json", e) {
+                "Campaign ${message.id}: frequency rule could not be read, so it is not shown"
+            }
             return false  // On parse error, fail closed — consistent with matchesAudience
         }
     }
@@ -235,7 +241,9 @@ internal class IAMRulesEngine(
             }
 
             val groups = rawGroups as? JSONArray ?: run {
-                PELogger.error("Message ${message.id}: audience groups is not an array — failing closed")
+                PELog.wOnceInDebug(PESubsystem.IAM, "iam-audience-groups-shape", null) {
+                    "Campaign ${message.id}: audience groups is not an array, so it is not shown"
+                }
                 return false
             }
 
@@ -245,7 +253,10 @@ internal class IAMRulesEngine(
 
             val topMatch = matchModeOf(audience, MATCH_ANY)
                 ?: run {
-                    PELogger.error("Unknown audience match mode on message ${message.id} — failing closed")
+                    // A match mode added by a newer backend (forward compatibility), not a fault: DEBUG.
+                    PELog.d(PESubsystem.IAM) {
+                        "Campaign ${message.id}: unknown audience match mode, so it is not shown"
+                    }
                     return false
                 }
 
@@ -261,13 +272,16 @@ internal class IAMRulesEngine(
                 // empty group open the campaign to everyone. Skip it instead —
                 // fail-open is the wrong direction for targeting.
                 if (conditions == null || conditions.length() == 0) {
-                    PELogger.debug("Message ${message.id}: skipping audience group $i with no conditions")
+                    PELog.v(PESubsystem.IAM) { "Message ${message.id}: skipping audience group $i with no conditions" }
                     continue
                 }
 
                 val groupMatch = matchModeOf(group, MATCH_ALL)
                     ?: run {
-                        PELogger.error("Unknown group match mode on message ${message.id} — failing closed")
+                        // A match mode added by a newer backend (forward compatibility), not a fault: DEBUG.
+                        PELog.d(PESubsystem.IAM) {
+                            "Campaign ${message.id}: unknown audience group match mode, so it is not shown"
+                        }
                         return false
                     }
 
@@ -284,13 +298,15 @@ internal class IAMRulesEngine(
             // Criteria were present but none usable (every group empty) — fail closed
             // rather than treating it as "no criteria".
             if (groupsEvaluated == 0) {
-                PELogger.debug("Message ${message.id}: audience had groups but none evaluable — not eligible")
+                PELog.v(PESubsystem.IAM) { "Message ${message.id}: audience had groups but none evaluable — not eligible" }
                 return false
             }
 
             return if (topMatch == MATCH_ANY) anyMatched else allMatched
         } catch (e: Exception) {
-            PELogger.error("Error evaluating audience criteria: ${e.message}", e)
+            PELog.wOnceInDebug(PESubsystem.IAM, "iam-audience-json", e) {
+                "Campaign ${message.id}: audience rule could not be read, so it is not shown"
+            }
             return false  // On parse error, fail closed — don't risk mis-targeting
         }
     }
@@ -663,13 +679,18 @@ internal class IAMRulesEngine(
 
             rawConditions?.let { raw ->
                 val conditions = raw as? JSONArray ?: run {
-                    PELogger.error("Trigger conditions on ${message.id} is not an array — failing closed")
+                    PELog.wOnceInDebug(PESubsystem.IAM, "iam-trigger-conditions-shape", null) {
+                        "Campaign ${message.id}: trigger conditions is not an array, so it is not shown"
+                    }
                     return false
                 }
                 if (conditions.length() == 0) return true  // no requirements
                 val match = matchModeOf(trigger, MATCH_ALL)
                     ?: run {
-                        PELogger.error("Unknown trigger match mode on ${message.id} — failing closed")
+                        // A match mode added by a newer backend (forward compatibility), not a fault: DEBUG.
+                        PELog.d(PESubsystem.IAM) {
+                            "Campaign ${message.id}: unknown trigger match mode, so it is not shown"
+                        }
                         return false
                     }
                 return matchesConditions(conditions, match, params ?: emptyMap())
@@ -693,7 +714,9 @@ internal class IAMRulesEngine(
             }
             return true
         } catch (e: Exception) {
-            PELogger.error("Error evaluating trigger conditions for ${message.id}: ${e.message}", e)
+            PELog.wOnceInDebug(PESubsystem.IAM, "iam-trigger-conditions-json", e) {
+                "Campaign ${message.id}: trigger conditions could not be read, so it is not shown"
+            }
             return false  // fail closed, consistent with audience
         }
     }

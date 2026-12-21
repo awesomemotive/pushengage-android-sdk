@@ -52,3 +52,10 @@
 -dontwarn org.bouncycastle.jsse.**
 -dontwarn org.conscrypt.**
 -dontwarn org.openjsse.**
+
+# Room databases: WorkManager's WorkDatabase and the SDK's PERoomDatabase. Room
+# creates the generated *_Impl class by name and calls its no-argument
+# constructor. Room 2.4's own rule keeps the class but not the constructor, and
+# R8 in Android Gradle plugin 9 then removes it, so a minified host app crashed
+# at launch ("Failed to create an instance of androidx.work.impl.WorkDatabase").
+-keep class * extends androidx.room.RoomDatabase { <init>(); }

@@ -14,6 +14,7 @@ import android.util.AttributeSet
 import android.view.*
 import android.webkit.WebStorage
 import android.webkit.WebView
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebViewClient
 import android.webkit.JavascriptInterface
@@ -21,9 +22,12 @@ import androidx.annotation.RequiresApi
 import android.widget.FrameLayout
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
-import com.pushengage.pushengage.helper.PELogger
 import com.pushengage.pushengage.iam.model.IAMPosition
 import com.pushengage.pushengage.iam.util.IAMWebViewUtil
+import com.pushengage.pushengage.logging.PELog
+import com.pushengage.pushengage.logging.PELogLevel
+import com.pushengage.pushengage.logging.PERedactor
+import com.pushengage.pushengage.logging.PESubsystem
 
 /**
  * Container class for WebView that handles the display of in-app messages
@@ -63,6 +67,16 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
     private var bannerInsetWaitView: View? = null
     private var bannerInsetWaitListener: ViewTreeObserver.OnPreDrawListener? = null
 
+    /** The anchor watched for size changes (see watchAnchorSize). */
+    private var resizeWatchedAnchor: View? = null
+    private val anchorLayoutListener = View.OnLayoutChangeListener {
+            _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+        if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) {
+            // Called from inside the anchor's layout pass: resize on the next frame.
+            post { reapplyPositionInsetMargins() }
+        }
+    }
+
     companion object {
         /**
          * Whether to switch on WebView remote debugging. The switch is PROCESS-GLOBAL:
@@ -70,9 +84,16 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
          * DevTools. SDK logging alone is not enough — customers ship with it on to
          * diagnose field issues — so it also requires the host app to be a
          * debuggable build, and is never enabled in a release build.
+         *
+         * Once switched on it stays on for the rest of the process: the SDK never
+         * calls setWebContentsDebuggingEnabled(false), so lowering the level later
+         * (or a later display that answers false here) does not turn it off.
+         * `enableLogging(true)` maps to DEBUG and does not turn it on.
          */
         internal fun shouldEnableWebContentsDebugging(context: Context?): Boolean {
-            if (!PELogger.isLoggingEnabled()) return false
+            // VERBOSE, not DEBUG: DEBUG is the default in every debuggable app, and this
+            // must stay an explicit opt-in (setLogLevel(VERBOSE) or the setprop override).
+            if (!PELog.isEnabled(PELogLevel.VERBOSE)) return false
             val flags = context?.applicationInfo?.flags ?: return false
             return (flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
         }
@@ -99,6 +120,13 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
          * is used (see consumeGesture) — so it can afford to be generous.
          */
         private const val USER_GESTURE_WINDOW_MS = 3_000L
+
+        /**
+         * A campaign URL for a DEBUG line: only `scheme://host` (campaign links carry
+         * tokens and personal data in the path and query); the whole URL at VERBOSE.
+         */
+        private fun urlForLog(url: String?): String =
+            if (PELog.isEnabled(PELogLevel.VERBOSE)) url.orEmpty() else PERedactor.urlForLog(url, hostOnly = true)
     }
 
     private var entryAnimationCallback: (() -> Unit)? = null
@@ -152,7 +180,18 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
                 // Fix text size issues
                 defaultTextEncodingName = "UTF-8"
                 defaultFontSize = 16
-                
+
+                // Campaign HTML is backend-authored, so pin the WebView to the least it
+                // needs. Several of these match the platform default on newer API levels,
+                // but setting them explicitly keeps the posture the same on every API level
+                // and every WebView version, instead of depending on defaults.
+                allowFileAccess = false      // no file:// reads
+                allowContentAccess = false   // no content:// reads from other apps' providers
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                    // no http subresources under the https base origin
+                    mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                }
+
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT &&
                     shouldEnableWebContentsDebugging(context)
                 ) {
@@ -186,10 +225,22 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
             
             // Only add JS interface on API 17+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1) {
-                PELogger.debug("WebView: Adding JavaScript interface")
+                PELog.v(PESubsystem.IAM) { "WebView: Adding JavaScript interface" }
                 addJavascriptInterface(JsBridge(), "Android")
             } else {
-                PELogger.error("WebView: Cannot add JavaScript interface - API level too low")
+                // A device state (API 16), not something the host can fix: DEBUG.
+                PELog.d(PESubsystem.IAM) {
+                    "WebView: no JavaScript interface below API 17; in-app message buttons do not work on this device"
+                }
+            }
+        }
+
+        // No third-party cookies for campaign content (platform default on newer APIs; pinned).
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            try {
+                webView?.let { android.webkit.CookieManager.getInstance().setAcceptThirdPartyCookies(it, false) }
+            } catch (e: Exception) {
+                PELog.d(PESubsystem.IAM, e) { "WebView: could not restrict third-party cookies" }
             }
         }
 
@@ -254,25 +305,28 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
             null
         } ?: return
         val scheme = uri.scheme?.lowercase()
-        if ((scheme != "http" && scheme != "https") || uri.host == DUMMY_BASE_HOST) {
-            PELogger.debug("WebView: blocked in-place navigation to $url")
+        if ((scheme != "http" && scheme != "https") || DUMMY_BASE_HOST.equals(uri.host, ignoreCase = true)) {
+            PELog.d(PESubsystem.IAM) { "WebView: blocked in-place navigation to ${urlForLog(url)}" }
             return
         }
         if (!userInitiated) {
-            PELogger.debug("WebView: refusing link-out to $url — no user gesture behind it (script-initiated)")
+            PELog.d(PESubsystem.IAM) { "WebView: refusing link-out to ${urlForLog(url)} — no user gesture behind it (script-initiated)" }
             return
         }
         val ctx = context ?: return
         consumeGesture()
         try {
             val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, uri)
+            // CATEGORY_BROWSABLE: the URL is campaign-authored, so restrict it to apps that
+            // opted in to handling web link-outs rather than any activity matching the URI.
+            intent.addCategory(android.content.Intent.CATEGORY_BROWSABLE)
             if (ctx !is android.app.Activity) {
                 intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             ctx.startActivity(intent)
-            PELogger.debug("WebView: opened link in external browser: $url")
+            PELog.v(PESubsystem.IAM) { "WebView: opened link in external browser: $url" }
         } catch (e: Exception) {
-            PELogger.error("WebView: unable to open link externally: ${e.message}", e)
+            PELog.d(PESubsystem.IAM, e) { "WebView: unable to open link externally: ${urlForLog(url)}" }
         }
     }
 
@@ -283,21 +337,69 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
      * loads on every supported API level means minSdk 16 never sees either.
      */
     private fun createWebViewClient(): WebViewClient =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            GestureAwareMessageWebViewClient()
-        } else {
-            MessageWebViewClient()
+        when {
+            // onRenderProcessGone + RenderProcessGoneDetail are API 26 (O), so the client
+            // that overrides it must only be loaded there — keeping that symbol out of the
+            // classes that load on API 16-25 (same pattern as the gesture-aware client).
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.O -> RenderProcessAwareMessageWebViewClient()
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.N -> GestureAwareMessageWebViewClient()
+            else -> MessageWebViewClient()
         }
+
+    /**
+     * API 26+ client that handles renderer death. The default WebViewClient returns false
+     * from onRenderProcessGone, which Android turns into termination of the WHOLE host app
+     * process ("Render process crash wasn't handled ... triggering application crash"). A
+     * renderer can die from an OS kill under memory pressure or from the campaign content
+     * itself, so this is a host-availability hazard. Returning true keeps the host alive;
+     * the dead WebView can never be reused, so it is removed and destroyed and the message
+     * dismissed.
+     */
+    @RequiresApi(Build.VERSION_CODES.O)
+    private inner class RenderProcessAwareMessageWebViewClient : GestureAwareMessageWebViewClient() {
+        override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+            PELog.d(PESubsystem.IAM) { "WebView renderer gone (didCrash=${detail?.didCrash()}); keeping host alive and dismissing message" }
+            val listener = dismissListener
+            try {
+                (this@IAMWebViewContainer.parent as? ViewGroup)?.removeView(this@IAMWebViewContainer)
+                view?.let {
+                    (it.parent as? ViewGroup)?.removeView(it)
+                    it.destroy()
+                }
+                if (webView === view) webView = null
+            } catch (e: Exception) {
+                PELog.d(PESubsystem.IAM, e) { "WebView: error tearing down after renderer gone" }
+            }
+            listener?.invoke()
+            return true
+        }
+    }
 
     private open inner class MessageWebViewClient : WebViewClient() {
         override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
             super.onPageStarted(view, url, favicon)
-            PELogger.debug("WebView: onPageStarted, URL: $url")
+            PELog.v(PESubsystem.IAM) { "WebView: onPageStarted, URL: $url" }
+            // Defense in depth for the never-navigate-in-place invariant. The injected CSP
+            // form-action 'none' stops form submissions, and shouldOverrideUrlLoading stops
+            // link navigations, but POST navigations never reach that callback. If a
+            // main-frame load to a non-dummy http(s) origin ever begins anyway, abort it so
+            // a third-party page cannot inherit this WebView and its attached bridge. Legit
+            // link-outs are opened in the external browser and never load in this WebView.
+            val uri = try {
+                android.net.Uri.parse(url ?: return)
+            } catch (e: Exception) {
+                return
+            }
+            val scheme = uri.scheme?.lowercase()
+            if ((scheme == "http" || scheme == "https") && uri.host != null && !DUMMY_BASE_HOST.equals(uri.host, ignoreCase = true)) {
+                PELog.d(PESubsystem.IAM) { "WebView: aborting in-place navigation to ${urlForLog(url)} (non-local origin)" }
+                view?.stopLoading()
+            }
         }
 
         override fun onPageFinished(view: WebView?, url: String?) {
             super.onPageFinished(view, url)
-            PELogger.debug("WebView: onPageFinished, URL: $url")
+            PELog.v(PESubsystem.IAM) { "WebView: onPageFinished, URL: $url" }
 
             // Get the content height through multiple methods
             measureContentHeight()
@@ -340,12 +442,15 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
 
         override fun onReceivedError(view: WebView?, errorCode: Int, description: String?, failingUrl: String?) {
             super.onReceivedError(view, errorCode, description, failingUrl)
-            PELogger.error("WebView: Error loading content: $description (code: $errorCode)")
+            // Main-frame errors only: the message is up but its content did not load.
+            PELog.wOnce(PESubsystem.IAM, "iam-webview-load", null) {
+                "WebView: in-app message content failed to load: $description (code: $errorCode)"
+            }
         }
     }
 
     @RequiresApi(Build.VERSION_CODES.N)
-    private inner class GestureAwareMessageWebViewClient : MessageWebViewClient() {
+    private open inner class GestureAwareMessageWebViewClient : MessageWebViewClient() {
         override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
             // hasGesture() is the platform's own answer, and it covers activations
             // that never touch this view tree (TalkBack, for one). It is documented
@@ -417,13 +522,13 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
             WebStorage.getInstance().deleteOrigin("https://$DUMMY_BASE_HOST")
         } catch (e: Exception) {
             // Never let storage hygiene stop a message from displaying.
-            PELogger.error("IAM: could not clear message storage: ${e.message}", e)
+            PELog.d(PESubsystem.IAM, e) { "WebView: could not clear message storage" }
         }
     }
 
     fun loadContent(htmlContent: String) {
         if (webView == null) {
-            PELogger.debug("loadContent: WebView was null, setting up")
+            PELog.v(PESubsystem.IAM) { "loadContent: WebView was null, setting up" }
             setupWebView()
         }
 
@@ -434,10 +539,12 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
         val processedHtml = IAMWebViewUtil.prepareHtmlContent(htmlContent)
         
         // Log a preview of the HTML for debugging
-        PELogger.debug("loadContent: HTML content preview: " + 
-            if (htmlContent.length > 100) htmlContent.substring(0, 100) + "..." else htmlContent)
+        PELog.v(PESubsystem.IAM) {
+            "loadContent: HTML content preview: " +
+                if (htmlContent.length > 100) htmlContent.substring(0, 100) + "..." else htmlContent
+        }
         
-        PELogger.debug("loadContent: Loading HTML content, length: ${processedHtml.length}")
+        PELog.v(PESubsystem.IAM) { "loadContent: Loading HTML content, length: ${processedHtml.length}" }
         
         // Reset contentHeight before loading new content
         contentHeight = 0
@@ -476,7 +583,7 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
         }
         webView?.let { view ->
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
-                PELogger.debug("measureContentHeight: Using evaluateJavascript (API 19+)")
+                PELog.v(PESubsystem.IAM) { "measureContentHeight: Using evaluateJavascript (API 19+)" }
                 
                 // More comprehensive JavaScript to get accurate content height
                 view.evaluateJavascript(
@@ -553,15 +660,15 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
                         val cleanResult = result?.trim('"')?.trim()
                         val cssPx = cleanResult?.toFloatOrNull()
                         if (cssPx == null || !cssPx.isFinite()) {
-                            PELogger.debug(
+                            PELog.v(PESubsystem.IAM) {
                                 "measureContentHeight: no usable height in JS result " +
                                     "\"$result\" — leaving the message as it is"
-                            )
+                            }
                         } else {
                             // JS reports CSS pixels; convert to device pixels so this is
                             // directly comparable with layout heights and the CENTER cap.
                             val height = cssPxToDevicePx(cssPx)
-                            PELogger.debug("measureContentHeight: Got height from JS: $height px")
+                            PELog.v(PESubsystem.IAM) { "measureContentHeight: Got height from JS: $height px" }
 
                             // Always take the maximum height we've encountered
                             val finalHeight = Math.max(height, contentHeight)
@@ -571,12 +678,12 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
                             view.post {
                                 view.layoutParams = view.layoutParams.apply {
                                     this.height = finalHeight
-                                    PELogger.debug("measureContentHeight: Setting WebView height to $finalHeight")
+                                    PELog.v(PESubsystem.IAM) { "measureContentHeight: Setting WebView height to $finalHeight" }
                                 }
 
                                 // Then update the layout based on position
                                 currentPosition?.let { position ->
-                                    PELogger.debug("measureContentHeight: Updating layout with position $position and height $finalHeight")
+                                    PELog.v(PESubsystem.IAM) { "measureContentHeight: Updating layout with position $position and height $finalHeight" }
                                     updateLayout(position, finalHeight)
                                 }
 
@@ -592,21 +699,21 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
                             }
                         }
                     } catch (e: Exception) {
-                        PELogger.error("Error measuring height: ${e.message}", e)
+                        PELog.d(PESubsystem.IAM, e) { "measureContentHeight: could not apply the measured height" }
                     }
                 }
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR1) {
                 // Fallback for API 17/18: use loadUrl and JS interface
-                PELogger.debug("measureContentHeight: Using loadUrl with JS bridge (API 17-18)")
+                PELog.v(PESubsystem.IAM) { "measureContentHeight: Using loadUrl with JS bridge (API 17-18)" }
                 view.loadUrl("javascript:window.Android.onContentHeightMeasured(Math.max(document.body.scrollHeight, document.body.offsetHeight, document.documentElement.clientHeight, document.documentElement.scrollHeight, document.documentElement.offsetHeight));")
             } else {
                 // API < 17: No JS bridge, fallback to WRAP_CONTENT
-                PELogger.debug("measureContentHeight: API too low for JS bridge, using WRAP_CONTENT")
+                PELog.v(PESubsystem.IAM) { "measureContentHeight: API too low for JS bridge, using WRAP_CONTENT" }
                 view.layoutParams = view.layoutParams.apply {
                     height = ViewGroup.LayoutParams.WRAP_CONTENT
                 }
             }
-        } ?: PELogger.debug("measureContentHeight: WebView is null")
+        } ?: PELog.v(PESubsystem.IAM) { "measureContentHeight: WebView is null" }
     }
 
     override fun onTouch(v: View?, event: MotionEvent?): Boolean {
@@ -625,50 +732,77 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
      */
     private var lastTouchUptimeMs: Long = -1L
 
+    /**
+     * When TalkBack last activated a control in this message, as
+     * [SystemClock.uptimeMillis]; -1 until the first accessibility click. Read by
+     * [hasRecentAccessibilityClick].
+     */
+    private var lastAccessibilityClickUptimeMs: Long = -1L
+
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         // Every touch aimed at the message — on the WebView or on the scrim around
         // it — enters the view tree here, so this is the one place that knows a
         // finger was just on the message. Only the LIFT is recorded: a tapped link
         // navigates on touchend, whereas a scroll is a stream of ACTION_MOVEs that
-        // must not hold the gate open for the whole gesture.
+        // must not hold the gate open for the whole gesture. And only a lift that
+        // lands INSIDE the WebView counts: a tap on the surrounding scrim is a
+        // dismiss gesture, not an interaction with campaign content, so it must not
+        // arm the "a user did this" gate that lets content navigate or call the bridge.
         if (ev.actionMasked == MotionEvent.ACTION_UP) {
-            lastTouchUptimeMs = SystemClock.uptimeMillis()
+            val wv = webView
+            if (wv != null && isPointInsideView(ev.rawX, ev.rawY, wv)) {
+                lastTouchUptimeMs = SystemClock.uptimeMillis()
+            }
         }
         return super.dispatchTouchEvent(ev)
+    }
+
+    override fun onRequestSendAccessibilityEvent(
+        child: View,
+        event: android.view.accessibility.AccessibilityEvent
+    ): Boolean {
+        // TalkBack activates a control inside the WebView without any MotionEvent reaching
+        // this view tree, but the activation does surface here as a TYPE_VIEW_CLICKED
+        // accessibility event from the child. Arm the same short gesture window from that,
+        // so a screen-reader user's tap is honoured — without granting a permanent bypass
+        // that would let script-initiated actions through for the whole time TalkBack is on.
+        if (event.eventType == android.view.accessibility.AccessibilityEvent.TYPE_VIEW_CLICKED) {
+            lastAccessibilityClickUptimeMs = SystemClock.uptimeMillis()
+        }
+        return super.onRequestSendAccessibilityEvent(child, event)
     }
 
     private fun hasRecentTouch(): Boolean =
         lastTouchUptimeMs >= 0 &&
             SystemClock.uptimeMillis() - lastTouchUptimeMs <= USER_GESTURE_WINDOW_MS
 
+    private fun hasRecentAccessibilityClick(): Boolean =
+        lastAccessibilityClickUptimeMs >= 0 &&
+            SystemClock.uptimeMillis() - lastAccessibilityClickUptimeMs <= USER_GESTURE_WINDOW_MS
+
     /**
      * Whether a user interaction stands behind whatever the page is asking for
-     * right now: a recent lift on the message, or a screen reader driving it.
-     * TalkBack activates buttons without any MotionEvent reaching this view tree
-     * and the bridge has no platform gesture flag to fall back on, so blocking
-     * every campaign button for screen-reader users would be the wrong trade.
+     * right now: a recent lift inside the message, or a recent TalkBack activation
+     * of a control in it. Neither is a standing permission — both are short windows
+     * (see [USER_GESTURE_WINDOW_MS]) spent by [consumeGesture] — so a script cannot
+     * ride "TalkBack is enabled" to act without the user.
      */
-    private fun userGestureBehind(): Boolean = hasRecentTouch() || touchExplorationEnabled()
-
-    private fun touchExplorationEnabled(): Boolean {
-        val am = context?.getSystemService(Context.ACCESSIBILITY_SERVICE)
-            as? android.view.accessibility.AccessibilityManager
-        return am?.isTouchExplorationEnabled == true
-    }
+    private fun userGestureBehind(): Boolean = hasRecentTouch() || hasRecentAccessibilityClick()
 
     /**
      * One tap pays for one thing. Spent when a hand-off or a bridge action is
-     * accepted, so a page retrying in a loop cannot ride a single lift for the
-     * rest of the window.
+     * accepted, so a page retrying in a loop cannot ride a single lift (or a single
+     * TalkBack activation) for the rest of the window.
      */
     private fun consumeGesture() {
         lastTouchUptimeMs = -1L
+        lastAccessibilityClickUptimeMs = -1L
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         // For gestures inside the WebView, let the WebView handle it with higher priority
         if (webView != null && isPointInsideView(event.rawX, event.rawY, webView!!)) {
-            PELogger.debug("onTouchEvent: Touch inside WebView, letting WebView handle it")
+            PELog.v(PESubsystem.IAM) { "onTouchEvent: Touch inside WebView, letting WebView handle it" }
             return webView!!.dispatchTouchEvent(event)
         }
 
@@ -691,11 +825,15 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
 
     fun cleanup() {
         cancelBannerInsetWait()
+        stopWatchingAnchorSize()
         clearMessageStorage()
         webView?.apply {
             stopLoading()
             clearHistory()
-            clearCache(true)
+            // clearCache(false): clear only this WebView's in-memory cache. clearCache(true)
+            // also wipes the on-disk cache, which is shared by EVERY WebView in the host app,
+            // so an SDK message teardown was evicting the host's own cached web content.
+            clearCache(false)
             loadUrl("about:blank")
             onPause()
             removeAllViews()
@@ -726,10 +864,10 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
         // Store the height if provided (for reference, but we'll use WRAP_CONTENT)
         if (height > 0) {
             contentHeight = height
-            PELogger.debug("updateLayout: Content height reference is now $contentHeight")
+            PELog.v(PESubsystem.IAM) { "updateLayout: Content height reference is now $contentHeight" }
         }
 
-        PELogger.debug("updateLayout: Setting layout for position $position")
+        PELog.v(PESubsystem.IAM) { "updateLayout: Setting layout for position $position" }
         
         // Apply special handling for each position type
         val layoutParams = when (position) {
@@ -775,7 +913,7 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
         requestLayout()
         invalidate()
         
-        PELogger.debug("updateLayout: Layout updated for position $position")
+        PELog.v(PESubsystem.IAM) { "updateLayout: Layout updated for position $position" }
     }
 
     /**
@@ -804,9 +942,9 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
             // contentHeight is already device pixels (converted at ingestion).
             val contentPx = contentHeight
             if (contentHeight > 0 && contentPx > wv.height + dpToPx(8)) {
-                PELogger.debug(
+                PELog.v(PESubsystem.IAM) {
                     "ensureScrollableIfClipped: content ${contentPx}px > view ${wv.height}px — enabling page scroll"
-                )
+                }
                 wv.isVerticalScrollBarEnabled = true
                 wv.evaluateJavascript(
                     // Percentage heights are self-referential inside a
@@ -874,18 +1012,28 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
                             // Force explicit pixel heights from the *current*
                             // window.innerHeight so the page fills the window,
                             // and make the direct children stretch too.
-                            var h = window.innerHeight;
-                            if (!h) { return false; }
-                            [document.documentElement, document.body].forEach(function(e){
-                                e.style.height = h + 'px';
-                                e.style.minHeight = h + 'px';
-                                e.style.margin = '0';
-                            });
-                            var kids = document.body.children;
-                            for (var i = 0; i < kids.length; i++) {
-                                kids[i].style.minHeight = h + 'px';
+                            function pin() {
+                                var h = window.innerHeight;
+                                if (!h) { return false; }
+                                [document.documentElement, document.body].forEach(function(e){
+                                    e.style.height = h + 'px';
+                                    e.style.minHeight = h + 'px';
+                                    e.style.margin = '0';
+                                });
+                                var kids = document.body.children;
+                                for (var i = 0; i < kids.length; i++) {
+                                    kids[i].style.minHeight = h + 'px';
+                                }
+                                return true;
                             }
-                            return true;
+                            // Pin again whenever the window changes size (a rotation
+                            // the host handles itself), or the page keeps the old
+                            // orientation's height.
+                            if (!window.__pePinOnResize) {
+                                window.__pePinOnResize = true;
+                                window.addEventListener('resize', pin);
+                            }
+                            return pin();
                         })();
                     """.trimIndent()
                     else -> ""
@@ -958,7 +1106,7 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
                 try {
                     currentPosition = IAMPosition.valueOf(positionName)
                 } catch (e: IllegalArgumentException) {
-                    PELogger.error("Error restoring IAM position: ${e.message}", e)
+                    PELog.d(PESubsystem.IAM, e) { "onRestoreInstanceState: unknown saved position $positionName" }
                 }
             }
             contentHeight = state.getInt(KEY_CONTENT_HEIGHT)
@@ -986,12 +1134,24 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
             ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            topMargin = statusBarOverlapPx() + margin + bannerExtraInsetPx
-            bottomMargin = navigationBarOverlapPx() + margin
+            topMargin = bannerTopMarginPx(IAMPosition.TOP)
+            bottomMargin = bannerBottomMarginPx(IAMPosition.TOP)
             leftMargin = margin
             rightMargin = margin
         }
     }
+
+    /**
+     * Top margin of a TOP or BOTTOM banner card: the status-bar overlap plus the 16dp card
+     * margin, plus the app's extra inset on a TOP banner's own edge. On a BOTTOM banner this is
+     * the far side, which caps the card's height (see createTopLayoutParams).
+     */
+    private fun bannerTopMarginPx(position: IAMPosition): Int =
+        statusBarOverlapPx() + dpToPx(16) + if (position == IAMPosition.TOP) bannerExtraInsetPx else 0
+
+    /** Bottom-edge counterpart of [bannerTopMarginPx]. */
+    private fun bannerBottomMarginPx(position: IAMPosition): Int =
+        navigationBarOverlapPx() + dpToPx(16) + if (position == IAMPosition.BOTTOM) bannerExtraInsetPx else 0
 
     private fun createBottomLayoutParams(): LayoutParams {
         // Render bottom banners as a contained, floating card (see createTopLayoutParams).
@@ -1001,8 +1161,8 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
             ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply {
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            topMargin = statusBarOverlapPx() + margin
-            bottomMargin = navigationBarOverlapPx() + margin + bannerExtraInsetPx
+            topMargin = bannerTopMarginPx(IAMPosition.BOTTOM)
+            bottomMargin = bannerBottomMarginPx(IAMPosition.BOTTOM)
             leftMargin = margin
             rightMargin = margin
         }
@@ -1138,16 +1298,16 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
             // classic host the content view already starts below the status
             // bar, so adding the inset would double it; in an edge-to-edge host
             // (Android 15+ at targetSdk 35+, Flutter) it is the full bar height.
-            IAMPosition.TOP -> {
-                val top = statusBarOverlapPx() + dpToPx(16) + bannerExtraInsetPx
-                if (lp.topMargin != top) {
+            // Both edges, not only the banner's own: the far-side margin is the card's height
+            // limit, and it was last computed with no bar overlap when the layout ran before
+            // the insets arrived. A tall card then grew under the status bar (BOTTOM) or the
+            // navigation bar (TOP), most visibly with a large app inset.
+            IAMPosition.TOP, IAMPosition.BOTTOM -> {
+                val position = currentPosition ?: return
+                val top = bannerTopMarginPx(position)
+                val bottom = bannerBottomMarginPx(position)
+                if (lp.topMargin != top || lp.bottomMargin != bottom) {
                     lp.topMargin = top
-                    wv.layoutParams = lp
-                }
-            }
-            IAMPosition.BOTTOM -> {
-                val bottom = navigationBarOverlapPx() + dpToPx(16) + bannerExtraInsetPx
-                if (lp.bottomMargin != bottom) {
                     lp.bottomMargin = bottom
                     wv.layoutParams = lp
                 }
@@ -1304,16 +1464,16 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
     private inner class JsBridge {
         @JavascriptInterface
         fun onContentHeightMeasured(height: Float) {
-            PELogger.debug("JsBridge: Content height measured: $height")
+            PELog.v(PESubsystem.IAM) { "JsBridge: Content height measured: $height" }
             
             // Need to run on UI thread
             post {
                 if (height <= 0) {
-                    PELogger.debug("JsBridge: Ignoring invalid height: $height")
+                    PELog.v(PESubsystem.IAM) { "JsBridge: Ignoring invalid height: $height" }
                     return@post
                 }
                 
-                PELogger.debug("JsBridge: Updating WebView height to $height")
+                PELog.v(PESubsystem.IAM) { "JsBridge: Updating WebView height to $height" }
                 
                 // Make sure height is at least a minimum value (50dp)
                 val minHeight = dpToPx(50)
@@ -1329,7 +1489,7 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
                 // For better reliability, always store the largest height we've seen
                 // (in case some measurements are partial)
                 contentHeight = contentHeight.coerceAtLeast(finalHeight)
-                PELogger.debug("JsBridge: Content height now: $contentHeight")
+                PELog.v(PESubsystem.IAM) { "JsBridge: Content height now: $contentHeight" }
                 
                 // Update WebView layout parameters based on position
                 webView?.let { wv ->
@@ -1375,10 +1535,16 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
         }
 
         @JavascriptInterface
-        fun handleAction(actionId: String) {
-            PELogger.debug("JsBridge: Action received from WebView: $actionId")
+        fun handleAction(actionId: String?) {
+            // Declared nullable: JS can pass null/undefined across the bridge, which would
+            // arrive as a null and throw against a non-null Kotlin parameter. Drop it.
+            if (actionId == null) {
+                PELog.d(PESubsystem.IAM) { "JsBridge: ignoring null actionId" }
+                return
+            }
+            PELog.v(PESubsystem.IAM) { "JsBridge: Action received from WebView: $actionId" }
             try {
-                PELogger.debug("JsBridge: Attempting to handle action on UI thread")
+                PELog.v(PESubsystem.IAM) { "JsBridge: Attempting to handle action on UI thread" }
                 post {
                     // The documented link-out route is an open_url ACTION through this
                     // bridge, and it reached the same ACTION_VIEW as a tapped link with no
@@ -1386,15 +1552,15 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
                     // open_url button ejected the user from the app. Same rule as the
                     // navigation gate: something the user did has to stand behind it.
                     if (!userGestureBehind()) {
-                        PELogger.debug("JsBridge: refusing action $actionId — no user gesture behind it (script-initiated)")
+                        PELog.d(PESubsystem.IAM) { "JsBridge: refusing action $actionId — no user gesture behind it (script-initiated)" }
                         return@post
                     }
                     consumeGesture()
-                    PELogger.debug("JsBridge: Now on UI thread, handling action: $actionId")
+                    PELog.v(PESubsystem.IAM) { "JsBridge: Now on UI thread, handling action: $actionId" }
                     this@IAMWebViewContainer.handleAction(actionId)
                 }
             } catch (e: Exception) {
-                PELogger.error("JsBridge: Error handling action", e)
+                PELog.wOnce(PESubsystem.IAM, "iam-action-bridge", e) { "JsBridge: an in-app message button tap was dropped ($actionId)" }
             }
         }
     }
@@ -1412,6 +1578,28 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
             insets
         }
         ViewCompat.requestApplyInsets(this)
+        watchAnchorSize(parent as? View)
+    }
+
+    /**
+     * Re-fits the message when the view it is anchored to changes size. A host that handles
+     * rotation itself (Flutter, React Native: `android:configChanges` includes orientation and
+     * screenSize) keeps the activity, so the message is not re-displayed. onConfigurationChanged
+     * runs before the anchor is laid out at its new size, so the size read there is the old
+     * orientation's: a FULL message kept the portrait height in landscape (buttons below the
+     * screen edge) and the landscape height back in portrait. The anchor's next layout carries
+     * the new size.
+     */
+    private fun watchAnchorSize(anchor: View?) {
+        if (anchor === resizeWatchedAnchor) return
+        stopWatchingAnchorSize()
+        anchor?.addOnLayoutChangeListener(anchorLayoutListener)
+        resizeWatchedAnchor = anchor
+    }
+
+    private fun stopWatchingAnchorSize() {
+        resizeWatchedAnchor?.removeOnLayoutChangeListener(anchorLayoutListener)
+        resizeWatchedAnchor = null
     }
 
     /**
@@ -1461,7 +1649,7 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
      */
     fun onOutsideTap(): Boolean {
         if (!dismissOnTap) {
-            PELogger.debug("Outside tap ignored: campaign opted out of dismiss-on-tap")
+            PELog.v(PESubsystem.IAM) { "Outside tap ignored: campaign opted out of dismiss-on-tap" }
             return false
         }
         dismissListener?.invoke()
@@ -1475,19 +1663,19 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
 
     // Implementation of IAMActionHandlerInterface
     override fun handleAction(actionId: String) {
-        PELogger.debug("IAMWebViewContainer: handleAction called with action: $actionId")
+        PELog.v(PESubsystem.IAM) { "IAMWebViewContainer: handleAction called with action: $actionId" }
         
         // Pass action to listener if available, otherwise try to find parent handler
         if (actionListener != null) {
-            PELogger.debug("IAMWebViewContainer: Using direct action listener")
+            PELog.v(PESubsystem.IAM) { "IAMWebViewContainer: Using direct action listener" }
             actionListener?.invoke(actionId)
         } else {
-            PELogger.debug("IAMWebViewContainer: Looking for parent action handler")
+            PELog.v(PESubsystem.IAM) { "IAMWebViewContainer: Looking for parent action handler" }
             // Try to find parent handler (original implementation)
             var parent = parent
             while (parent != null) {
                 if (parent is IAMActionHandlerInterface) {
-                    PELogger.debug("IAMWebViewContainer: Found parent action handler")
+                    PELog.v(PESubsystem.IAM) { "IAMWebViewContainer: Found parent action handler" }
                     (parent as IAMActionHandlerInterface).handleAction(actionId)
                     return
                 }
@@ -1495,9 +1683,9 @@ internal class IAMWebViewContainer @JvmOverloads constructor(
             }
             
             // If no handler found in parent views, try passing to dismissListener
-            PELogger.debug("IAMWebViewContainer: No parent action handler found")
+            PELog.d(PESubsystem.IAM) { "IAMWebViewContainer: No parent action handler found" }
             if (actionId == "dismiss_action" || actionId == "close_action") {
-                PELogger.debug("IAMWebViewContainer: Using dismiss listener")
+                PELog.v(PESubsystem.IAM) { "IAMWebViewContainer: Using dismiss listener" }
                 dismissListener?.invoke()
             }
         }

@@ -10,7 +10,8 @@ import androidx.core.content.ContextCompat;
 import android.content.pm.PackageManager;
 import com.pushengage.pushengage.Callbacks.PushEngagePermissionCallback;
 import com.pushengage.pushengage.PushEngage;
-import com.pushengage.pushengage.helper.PELogger;
+import com.pushengage.pushengage.logging.PELog;
+import com.pushengage.pushengage.logging.PESubsystem;
 
 /**
  * Completely invisible helper activity for automatic permission handling
@@ -29,7 +30,7 @@ public class PEPermissionHelperActivity extends ComponentActivity {
      */
     public static void requestPermission(android.app.Activity originalActivity,
             PushEngagePermissionCallback callback) {
-        PELogger.debug("Launching invisible permission helper");
+        PELog.d(PESubsystem.PERMISSION, "Launching invisible permission helper");
         pendingCallback = callback;
 
         Intent intent = new Intent(originalActivity, PEPermissionHelperActivity.class);
@@ -55,7 +56,7 @@ public class PEPermissionHelperActivity extends ComponentActivity {
             setTaskDescription(new android.app.ActivityManager.TaskDescription("", null, 0));
         }
 
-        PELogger.debug("Invisible helper created");
+        PELog.d(PESubsystem.PERMISSION, "Invisible helper created");
 
         // Request permission or finish immediately
         if (Build.VERSION.SDK_INT >= 33) {
@@ -63,15 +64,15 @@ public class PEPermissionHelperActivity extends ComponentActivity {
             int permissionState = ContextCompat.checkSelfPermission(this, POST_NOTIFICATIONS);
 
             if (permissionState == PackageManager.PERMISSION_GRANTED) {
-                PELogger.debug("Permission already granted");
+                PELog.d(PESubsystem.PERMISSION, "Permission already granted");
                 handleResult(true);
                 return;
             }
 
-            PELogger.debug("Requesting POST_NOTIFICATIONS permission");
+            PELog.d(PESubsystem.PERMISSION, "Requesting POST_NOTIFICATIONS permission");
             ActivityCompat.requestPermissions(this, new String[] { POST_NOTIFICATIONS }, PERMISSION_REQUEST_CODE);
         } else {
-            PELogger.debug("Permission not required for Android < 13");
+            PELog.d(PESubsystem.PERMISSION, "Permission not required for Android < 13");
             handleResult(true);
         }
     }
@@ -82,7 +83,7 @@ public class PEPermissionHelperActivity extends ComponentActivity {
 
         if (requestCode == PERMISSION_REQUEST_CODE) {
             boolean granted = grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
-            PELogger.debug("Permission result: " + granted);
+            PELog.d(PESubsystem.PERMISSION, "Permission result: " + granted);
             handleResult(granted);
         }
     }
@@ -91,7 +92,7 @@ public class PEPermissionHelperActivity extends ComponentActivity {
         try {
             // If permission is granted, automatically call subscribe
             if (granted) {
-                PELogger.debug("Permission granted, automatically calling subscribe");
+                PELog.d(PESubsystem.PERMISSION, "Permission granted, automatically calling subscribe");
                 PushEngage.subscribe();
             }
 
@@ -101,7 +102,7 @@ public class PEPermissionHelperActivity extends ComponentActivity {
                 pendingCallback = null;
             }
         } catch (Exception e) {
-            PELogger.error("Error handling permission result", e);
+            PELog.w(PESubsystem.PERMISSION, "Error handling permission result", e);
         }
 
         // Finish immediately without animation

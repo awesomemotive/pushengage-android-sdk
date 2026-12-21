@@ -11,8 +11,9 @@ import android.content.pm.PackageManager;
 import android.content.res.Resources;
 import android.net.ConnectivityManager;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.TextUtils;
-import android.util.Log;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -38,6 +39,7 @@ import com.google.gson.Gson;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.pushengage.pushengage.Callbacks.FcmConfigErrorListener;
+import com.pushengage.pushengage.Callbacks.PushEngageLogHandler;
 import com.pushengage.pushengage.iam.PEIAMInsets;
 import com.pushengage.pushengage.iam.PEIAMInsetsProvider;
 import com.pushengage.pushengage.iam.display.IAMBannerInsets;
@@ -60,12 +62,23 @@ import com.pushengage.pushengage.permissionhandling.PEPermissionFragment;
 
 import androidx.fragment.app.FragmentActivity;
 import com.pushengage.pushengage.Receiver.NetworkChangeReceiver;
+import com.pushengage.pushengage.helper.PEAppId;
+import com.pushengage.pushengage.helper.PEHttpError;
 import com.pushengage.pushengage.helper.PEConstants;
-import com.pushengage.pushengage.helper.PELogger;
 import com.pushengage.pushengage.helper.PEPlatformDetector;
 import com.pushengage.pushengage.helper.PEPrefs;
+import com.pushengage.pushengage.helper.PEDaemonRetryScheduler;
+import com.pushengage.pushengage.helper.PERetryScheduler;
+import com.pushengage.pushengage.helper.PESyncResponse;
 import com.pushengage.pushengage.RestClient.RestClient;
 import com.pushengage.pushengage.helper.PEUtilities;
+import com.pushengage.pushengage.logging.PEDeviceStateChecks;
+import com.pushengage.pushengage.logging.PEError;
+import com.pushengage.pushengage.logging.PELog;
+import com.pushengage.pushengage.logging.PELogLevel;
+import com.pushengage.pushengage.logging.PESetupReport;
+import com.pushengage.pushengage.logging.PESubsystem;
+import com.pushengage.pushengage.logging.PESyncOutcome;
 import com.pushengage.pushengage.model.request.AddDynamicSegmentRequest;
 import com.pushengage.pushengage.model.request.AddProfileIdRequest;
 import com.pushengage.pushengage.model.request.AddSegmentRequest;
@@ -91,10 +104,10 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Timer;
-import java.util.TimerTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import kotlin.io.TextStreamsKt;
 import retrofit2.Call;
@@ -110,22 +123,45 @@ public class PushEngage {
     private Context context;
     private PEPrefs prefs;
     private PEManagerType peManager;
-    private int addSubscribeRetryCount = 0;
-    private int siteSyncRetryCount = 0;
+    // Atomic: incremented from Retrofit callbacks (main thread) and the offline branches,
+    // which run on the retry scheduler's thread.
+    private final AtomicInteger addSubscribeRetryCount = new AtomicInteger(0);
+    private final AtomicInteger siteSyncRetryCount = new AtomicInteger(0);
     private final AtomicBoolean isFirebaseApiCallInProgress = new AtomicBoolean(false);
+    /**
+     * The App ID whose sync/android request is on its way, or null. A second sync for the same
+     * App ID is not sent while one is: NetworkChangeReceiver calls subscribe() on every
+     * connectivity change while the device is unregistered, so a change during the first sync
+     * sent a second sync (and, for a valid App ID, a second subscriber/add). Cleared as soon as
+     * the answer (or the failure) arrives.
+     */
+    private final AtomicReference<String> syncInFlightFor = new AtomicReference<>(null);
+    /**
+     * The first sync attempt's outcome in this process, for a setup checklist printed after
+     * it (by the registration that sync started). Set once, by {@link #recordFirstSyncOutcome}.
+     */
+    private volatile PESyncOutcome firstSyncOutcome;
+    /**
+     * True while a launch path that will print the setup checklist is under way: the FCM
+     * token request (subscribe()), the sync it starts, and the registration that sync
+     * starts. Set when the token is requested or the sync is enqueued; cleared by
+     * {@link #reportSetupOnce}, which every outcome of those paths calls. While it is set
+     * the build() fallback waits (see {@link #scheduleSetupReportFallback}).
+     */
+    private final AtomicBoolean setupOutcomeInFlight = new AtomicBoolean(false);
     private BroadcastReceiver networkChangeReceiver;
-
-    // FCM config-error listener is class-level rather than instance-level on purpose:
-    // hosts can register it before Builder.build(), so it cannot depend on a singleton existing.
-    // volatile so that an update from the host-app thread is visible to the OkHttp
-    // dispatcher / FIS callback threads on the next read.
-    private static volatile FcmConfigErrorListener fcmConfigErrorListener;
 
     // Constants — these legitimately have no per-instance meaning.
     private static final String TAG = "PushEngage";
     private static final int RETRY_COUNT = 3;
     private static final Gson gson = new Gson();
     private static final int DELAY = 180000;
+
+    /**
+     * Runs every delayed sync and subscriber/add retry. Package-private and non-final so
+     * tests can install a recording fake (PushEngageTestSupport) and run retries on demand.
+     */
+    static PERetryScheduler retryScheduler = PEDaemonRetryScheduler.INSTANCE;
 
     // Singleton machinery.
     private static final Object INIT_LOCK = new Object();
@@ -170,32 +206,87 @@ public class PushEngage {
      *
      * @param ctx The Android application context in which the library will
      *                operate.
-     * @param siteKey The unique identifier for the PushEngage site.
+     * @param siteKey The unique identifier for the PushEngage site, already trimmed by
+     *                {@link Builder#setAppId(String)}.
+     * @param reports Receives the App ID verdict (PE-1001 / PE-1002 / PE-1004) instead of
+     *                it being reported here: {@link Builder#build()} runs it once the
+     *                singleton is installed and INIT_LOCK is released. In-App Messaging is
+     *                initialized by build() itself, not here (see Builder#initLocked).
      */
-    private PushEngage(Context ctx, String siteKey) {
+    private PushEngage(Context ctx, String siteKey, List<Runnable> reports) {
         // Always capture applicationContext so callers passing an Activity don't leak it.
         Context appCtx = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
         this.context = appCtx;
         this.prefs = new PEPrefs(appCtx);
-        if (isAppIdValid(siteKey)) {
+        // An unusable App ID (missing or placeholder) is never stored. Any previously
+        // stored value is preserved so an unrelated re-init path can't blow away a working
+        // configuration; the sync call sites enforce their own guard for the fresh-install
+        // case where prefs hold nothing.
+        if (checkAppId(siteKey, reports)) {
+            // The first build() of a launch is where an App ID changed since the last launch
+            // (an app update, a settings switch) shows up; without this the previous site's
+            // subscriber was kept and no sync was sent (QA #57).
+            clearSiteDataIfAppIdChanged(appCtx, this.prefs, siteKey, reports);
             this.prefs.setSiteKey(siteKey);
-        } else {
-            // Build was called without a valid App ID. Preserve any previously stored
-            // value so an unrelated re-init path can't blow away a working configuration.
-            // The sync/subscriber call sites still enforce their own guard for the
-            // fresh-install case where prefs hold nothing.
-            PELogger.error(
-                    "PushEngage.Builder().setAppId(\"YOUR_APP_ID\") was not called (or received null/blank). "
-                            + "Existing App ID in preferences was preserved. "
-                            + "Sync and subscriber requests will be skipped until a valid App ID is configured.",
-                    null);
         }
         registerNetworkReceiver();
         this.peManager = new PEManager(appCtx, this.prefs);
+    }
 
-        // Initialize the In-App Messaging controller during SDK startup.
-        IAMControllerFactory.getInstance().initialize(appCtx, this.prefs);
-        PELogger.debug("IAM Controller initialized during SDK startup");
+    /**
+     * Wipes the previous site's cached subscriber and site state when the stored App ID is a
+     * different one, so an unsubscribe()/getSubscriberId() fired before the next sync can't
+     * act on the previous site's identifiers and the next sync re-registers this device.
+     * Shared by the first build() of a launch (the constructor) and a re-init, so both treat
+     * an App ID change the same way. Called under INIT_LOCK with an App ID that passed
+     * {@link #checkAppId} (already trimmed by {@link Builder#setAppId}); the INFO line goes to
+     * {@code reports}. The sync-rejection latch needs nothing here: checkAppId already reset
+     * it for this build() (PEAppId.recordBuildVerdict).
+     * <p>
+     * The previous site is also told this device unsubscribed: clearing the device alone left
+     * that site's server with an active subscriber for the same FCM token, so its campaigns
+     * still reached an app that now belongs to another site (QA #57). The request is built
+     * before the clear, from the previous site's ID, hash and API host, and sent once, after
+     * build() (best effort: if it fails, the previous site keeps the subscriber, as before).
+     */
+    private static void clearSiteDataIfAppIdChanged(Context context, PEPrefs prefs, String newSiteKey,
+            List<Runnable> reports) {
+        String stored = prefs.getSiteKey();
+        // Trimmed: 1.0.1 stored the App ID untrimmed, and " abc" then "abc" is the same site.
+        String previousSiteKey = stored == null ? "" : stored.trim();
+        if (previousSiteKey.isEmpty() || previousSiteKey.equals(newSiteKey)) {
+            return;
+        }
+        reports.add(() -> PELog.i(PESubsystem.INIT,
+                "App ID changed from '" + previousSiteKey + "' to '" + newSiteKey
+                        + "' — cached subscriber state cleared. The next sync will re-register this device."));
+        String previousHash = prefs.getHash();
+        long previousSiteId = prefs.getSiteId();
+        if (context != null && !TextUtils.isEmpty(previousHash) && previousSiteId != 0
+                && !prefs.isManuallyUnsubscribed()) {
+            // Without re-registration: a 404 (subscriber already gone) must not register this
+            // device again on either site.
+            Call<NetworkResponse> call = RestClient.getBackendClientWithoutReRegistration(context)
+                    .updateSubscriberStatus(new UpdateSubscriberStatusRequest(previousSiteId, previousHash, 1L,
+                            prefs.getDeleteOnNotificationDisable()));
+            reports.add(() -> call.enqueue(new Callback<NetworkResponse>() {
+                @Override
+                public void onResponse(@NonNull Call<NetworkResponse> c, @NonNull Response<NetworkResponse> response) {
+                    PELog.d(PESubsystem.SUBSCRIBE, response.isSuccessful()
+                            ? "Previous App ID's subscriber marked unsubscribed."
+                            : "Marking the previous App ID's subscriber unsubscribed failed with " + PEHttpError.describe(response));
+                }
+
+                @Override
+                public void onFailure(@NonNull Call<NetworkResponse> c, @NonNull Throwable t) {
+                    PELog.d(PESubsystem.SUBSCRIBE, "Marking the previous App ID's subscriber unsubscribed failed", t);
+                }
+            }));
+        }
+        prefs.clearSiteSpecificData();
+        // Errors reported for the previous App ID must print again for the new one. Done
+        // now, before the collected reports run.
+        PELog.resetDedup();
     }
 
     /**
@@ -218,10 +309,51 @@ public class PushEngage {
         if (inst == null || inst.prefs == null) {
             return;
         }
-        if (TextUtils.isEmpty(inst.prefs.getHash()) &&
-                "granted".equals(getNotificationPermissionStatus()) &&
-                !inst.prefs.isManuallyUnsubscribed()) {
+        // When no subscribe() starts, nothing downstream would print the setup checklist, so
+        // it prints here. An already-registered device is the usual relaunch.
+        if (!TextUtils.isEmpty(inst.prefs.getHash())) {
+            reportSetupOnce(inst, PESyncOutcome.notNeeded());
+        } else if (!"granted".equals(getNotificationPermissionStatus())) {
+            reportSetupOnce(inst, PESyncOutcome.notAttempted("notifications permission not granted"));
+        } else if (inst.prefs.isManuallyUnsubscribed()) {
+            reportSetupOnce(inst, PESyncOutcome.notAttempted("unsubscribed by the app"));
+        } else {
             subscribe();
+        }
+    }
+
+    /** How long after build() the setup checklist prints if no launch path has printed it. */
+    private static final long SETUP_REPORT_FALLBACK_MS = 10_000;
+    /** The fallback's one extra wait when a token request or sync is still in flight. */
+    private static final long SETUP_REPORT_FALLBACK_REARM_MS = 20_000;
+
+    /**
+     * Prints the setup checklist {@link #SETUP_REPORT_FALLBACK_MS} after build() unless a
+     * launch path printed it first. While the token request, the sync or the registration
+     * it starts is still in flight ({@link #setupOutcomeInFlight}), its outcome will print
+     * the checklist, so the fallback does not: it waits once more
+     * ({@link #SETUP_REPORT_FALLBACK_REARM_MS}) and then prints whatever is known ("no
+     * result yet" for a request that never answers). On the main looper; not a retry, so it
+     * does not go through {@link #retryScheduler}. The report's own once-per-process flag
+     * makes it harmless when it comes second.
+     */
+    private static void scheduleSetupReportFallback() {
+        postSetupReportFallback(SETUP_REPORT_FALLBACK_MS, true);
+    }
+
+    private static void postSetupReportFallback(long delayMs, boolean mayWaitAgain) {
+        try {
+            new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                PushEngage inst = instance;
+                if (inst == null) return;
+                if (mayWaitAgain && inst.setupOutcomeInFlight.get()) {
+                    postSetupReportFallback(SETUP_REPORT_FALLBACK_REARM_MS, false);
+                    return;
+                }
+                reportSetupOnce(inst, null);
+            }, delayMs);
+        } catch (Throwable ignored) {
+            // A diagnostic must never fail build().
         }
     }
 
@@ -274,58 +406,107 @@ public class PushEngage {
             return this;
         }
 
+        /**
+         * The App ID from the PushEngage dashboard. Surrounding whitespace (a stray space
+         * or newline from a copied value or a resource string) is removed, so validation,
+         * storage and the re-init comparison all see the same value.
+         */
         public Builder setAppId(String siteKey) {
-            this.siteKey = siteKey;
+            this.siteKey = siteKey == null ? null : siteKey.trim();
             return this;
         }
 
         @Nullable
         public PushEngage build() {
+            // What build() has to report (App ID verdicts, the lifecycle line) is collected
+            // under INIT_LOCK and reported after it is released, once `instance` is set. The
+            // reports reach host code (FcmConfigErrorListener, PushEngageLogHandler), which
+            // may call back into the SDK: those calls must see an installed SDK, and a
+            // nested build() must find the instance instead of creating a second one.
+            List<Runnable> reports = new ArrayList<>();
             synchronized (INIT_LOCK) {
-                if (instance == null) {
-                    if (context == null) {
-                        PELogger.error(
-                                "PushEngage.Builder().addContext(...) was not called. build() is a no-op.",
-                                null);
-                        return null;
-                    }
-                    instance = new PushEngage(context, siteKey);
-                } else {
-                    // Re-init: refresh the App ID (when valid) and reset retry counters to
-                    // preserve pre-refactor behavior where a fresh build() restarted retries.
-                    // Receiver/prefs/peManager are preserved so pending callbacks aren't orphaned.
-                    if (isAppIdValid(siteKey) && instance.prefs != null) {
-                        String previousSiteKey = instance.prefs.getSiteKey();
-                        if (previousSiteKey != null && !previousSiteKey.isEmpty()
-                                && !previousSiteKey.equals(siteKey)) {
-                            // App ID switched between builds — wipe cached subscriber/site
-                            // state so an unsubscribe()/getSubscriberId() fired before the
-                            // next sync can't act on the previous site's identifiers.
-                            PELogger.error(
-                                    "App ID changed from '" + previousSiteKey + "' to '" + siteKey
-                                            + "' — cached subscriber state cleared. The next sync will re-register this device.",
-                                    null);
-                            instance.prefs.clearSiteSpecificData();
-                        }
-                        instance.prefs.setSiteKey(siteKey);
-                    }
-                    instance.addSubscribeRetryCount = 0;
-                    instance.siteSyncRetryCount = 0;
-                }
-                // Re-detect on every build() so wrapper additions/removals across
-                // host-app versions propagate without requiring wrapper code changes.
-                // setPlatform() does not wipe a previously-set wrapperVersion — that
-                // value is owned by the wrapper plugin's own init call.
-                if (instance != null && instance.prefs != null) {
-                    instance.prefs.setPlatform(PEPlatformDetector.INSTANCE.detect());
-                }
+                initLocked(reports);
+            }
+            for (Runnable report : reports) {
+                report.run();
             }
             // Run subscribe-on-init outside the lock so FirebaseApp.initializeApp()'s
             // classpath scan and file I/O don't extend the window where INIT_LOCK
             // blocks concurrent build() calls. The `instance` field is volatile, so
             // its publication from the synchronized block is visible here.
             maybeAutoSubscribe();
+            if (instance != null) {
+                scheduleSetupReportFallback();
+            }
             return instance;
+        }
+
+        /**
+         * Report 0 of every build(). A failure here (an IAM bug, a missing class in a
+         * shrunk build) must not cost the app its push notifications: it is logged and the
+         * remaining reports, auto-subscribe and the setup-report fallback still run.
+         */
+        private static void initInAppMessaging(PushEngage inst) {
+            try {
+                IAMControllerFactory.getInstance().initialize(inst.context, inst.prefs);
+            } catch (RuntimeException | LinkageError e) {
+                PELog.w(PESubsystem.IAM, "In-app messaging could not start; push notifications are unaffected", e);
+            }
+        }
+
+        /** The body of {@link #build()}; caller holds INIT_LOCK. Reports go to {@code reports}. */
+        private void initLocked(List<Runnable> reports) {
+            final Context appCtx = context == null ? null
+                    : context.getApplicationContext() != null ? context.getApplicationContext() : context;
+            if (appCtx != null) {
+                PELog.init(appCtx);
+            }
+            if (instance == null) {
+                if (context == null) {
+                    reports.add(() -> PELog.e(PESubsystem.INIT,
+                            "PushEngage.Builder().addContext(...) was not called. build() is a no-op."));
+                    return;
+                }
+                instance = new PushEngage(context, siteKey, reports);
+            } else {
+                // Re-init: refresh the App ID (when usable) and reset retry counters to
+                // preserve pre-refactor behavior where a fresh build() restarted retries.
+                // Receiver/prefs/peManager are preserved so pending callbacks aren't orphaned.
+                // A missing or placeholder App ID keeps the stored one (and its subscriber state).
+                if (checkAppId(siteKey, reports) && instance.prefs != null) {
+                    clearSiteDataIfAppIdChanged(instance.context, instance.prefs, siteKey, reports);
+                    instance.prefs.setSiteKey(siteKey);
+                }
+                instance.addSubscribeRetryCount.set(0);
+                instance.siteSyncRetryCount.set(0);
+            }
+            // Re-detect on every build() so wrapper additions/removals across
+            // host-app versions propagate without requiring wrapper code changes.
+            // setPlatform() does not wipe a previously-set wrapperVersion — that
+            // value is owned by the wrapper plugin's own init call.
+            if (instance.prefs != null) {
+                instance.prefs.setPlatform(PEPlatformDetector.INSTANCE.detect());
+            }
+            // In-App Messaging starts as the FIRST report of EVERY build(), not only the one
+            // that created the instance. It logs through PELog (which can reach host code), so
+            // it cannot run here under INIT_LOCK; and once the lock is released another
+            // thread's build() can find `instance` already set before this thread's report
+            // has run. Queued on every build(), that second build() initializes IAM itself or
+            // waits for the init in progress (IAMControllerImpl.initialize is synchronized),
+            // so no build() returns with IAM uninitialized; a re-init only logs "already
+            // initialized" at DEBUG. What is NOT guaranteed: a PushEngage call made from
+            // another thread between the lock release and this report sees IAM not started.
+            final PushEngage iamInst = instance;
+            reports.add(0, () -> initInAppMessaging(iamInst));
+            String storedKey = instance.prefs != null ? instance.prefs.getSiteKey() : null;
+            reports.add(() -> PELog.d(PESubsystem.INIT, TextUtils.isEmpty(storedKey)
+                    ? "PushEngage " + PEConstants.SDK_VERSION + " initialized (no App ID)"
+                    : "PushEngage " + PEConstants.SDK_VERSION + " initialized for App ID " + storedKey));
+            if (appCtx != null) {
+                // PE-3001 / PE-3002 / PE-3004. They report through PELog, so they run with
+                // the other reports, after INIT_LOCK is released.
+                reports.add(() -> PEDeviceStateChecks.runAtInit(appCtx));
+            }
         }
 
     }
@@ -375,24 +556,33 @@ public class PushEngage {
     }
 
     /**
-     * Registers a listener invoked whenever the SDK detects an FCM configuration
-     * problem — either a mismatch between the host app's google-services.json and
-     * the configuration on the PushEngage dashboard, or an internally invalid
-     * google-services.json reported by Firebase itself.
+     * Registers a listener for the configuration errors the SDK reports, with one of
+     * the {@link PEErrorCodes} constants and the same three-line text printed to
+     * logcat ({@code [PE-nnnn] …}, {@code Fix: …}, {@code Docs: …}):
+     * <ul>
+     *   <li>1xxx — App ID / configuration (missing, placeholder, unexpected format,
+     *       API called before {@code build()});</li>
+     *   <li>2xxx — the server rejected the site or the subscriber (App ID not found,
+     *       site inactive, registration or sync rejected);</li>
+     *   <li>3xxx — device state (Play services unavailable, a conflicting messaging
+     *       service);</li>
+     *   <li>5xxx — Firebase configuration (5001–5004, values unchanged): Sender ID /
+     *       project mismatch with the dashboard, or Firebase Installations BAD_CONFIG.</li>
+     * </ul>
+     * The name is historical; it is not limited to FCM. Device and network states
+     * ({@code SERVER_UNREACHABLE}, {@code PERMISSION_NOT_GRANTED},
+     * {@code NOTIFICATIONS_DISABLED}) are logged but never delivered;
+     * {@code PLAY_SERVICES_UNAVAILABLE} is delivered only when the host app is
+     * debuggable. Each error is delivered once per
+     * app launch. A listener set late first receives the most recent errors (up to 32).
+     * Mismatches detected at sync time also cause the SDK to skip the subscriber-add call.
+     * Can be called before {@code build()}. Pass {@code null} to clear.
      * <p>
-     * The listener fires with one of the {@link PEErrorCodes} constants:
-     * {@code FCM_SENDER_ID_MISMATCH}, {@code FCM_PROJECT_ID_MISMATCH}, or
-     * {@code FCM_LOCAL_CONFIG_INVALID}, plus a human-readable message detailing
-     * the mismatch. Mismatches detected at sync time also cause the SDK to skip
-     * the subscriber-add call, so no permanently-undeliverable subscriber is
-     * created on the server.
-     * <p>
-     * Pass {@code null} to clear a previously-registered listener.
-     *
-     * @param listener the listener to invoke on config errors, or {@code null}
+     * The listener runs synchronously on the thread that produced the error (replayed
+     * errors: the thread calling this method). Keep it fast and do not block.
      */
     public static void setFcmConfigErrorListener(FcmConfigErrorListener listener) {
-        fcmConfigErrorListener = listener;
+        PELog.setErrorListener(listener);
     }
 
     /**
@@ -424,16 +614,18 @@ public class PushEngage {
     }
 
     /**
-     * Returns the live SDK instance, or {@code null} after notifying the caller
-     * via {@code callback.onFailure(null, "SDK not initialized")}. Call sites
+     * Returns the live SDK instance, or {@code null} after reporting PE-1003 for
+     * {@code methodName} (once per method) and notifying the caller via
+     * {@code callback.onFailure(null, "SDK not initialized")}. Call sites
      * must early-return when this returns {@code null}. Production callers that
      * additionally need {@code context} can rely on it being non-null whenever
      * {@code instance} is set via the public Builder; only test-seam construction
      * can produce a stub with null context.
      */
-    private static PushEngage requireInstance(PushEngageResponseCallback callback) {
+    private static PushEngage requireInstance(String methodName, PushEngageResponseCallback callback) {
         PushEngage inst = instance;
         if (inst == null) {
+            reportCalledBeforeBuild(methodName);
             if (callback != null) {
                 callback.onFailure(null, "SDK not initialized");
             }
@@ -443,17 +635,27 @@ public class PushEngage {
     }
 
     /**
-     * Returns the live SDK instance, or {@code null} after logging. Use from
+     * Returns the live SDK instance, or {@code null} after reporting PE-1003 for
+     * {@code methodName} (once per method). Use from
      * fire-and-forget statics, getters, and internal callbacks that have no
      * caller-supplied error sink.
      */
     private static PushEngage requireInstance(String methodName) {
         PushEngage inst = instance;
         if (inst == null) {
-            PELogger.error(methodName + " called before PushEngage.Builder().build()", null);
+            reportCalledBeforeBuild(methodName);
             return null;
         }
         return inst;
+    }
+
+    /**
+     * PE-1003, once per method per process (keyed on the method name, a bounded set).
+     * Never called under INIT_LOCK: {@code instance} is null only before the first
+     * build() installs it, and nothing inside initLocked() goes through requireInstance.
+     */
+    private static void reportCalledBeforeBuild(String methodName) {
+        PELog.integrationErrorKeyed(PEError.CALLED_BEFORE_BUILD, methodName, methodName);
     }
 
     /**
@@ -497,7 +699,7 @@ public class PushEngage {
     public static void setBadgeCount(int count) {
         PushEngage inst = instance;
         if (inst == null) {
-            PELogger.error("setBadgeCount called before PushEngage.Builder().build()", null);
+            reportCalledBeforeBuild("setBadgeCount");
             return;
         }
         int safeCount = Math.max(count, 0);
@@ -559,6 +761,9 @@ public class PushEngage {
         if (!inst.isFirebaseApiCallInProgress.compareAndSet(false, true)) {
             return;
         }
+        // The token's answer (or its failure) prints the setup checklist; until then the
+        // build() fallback waits for it.
+        inst.setupOutcomeInFlight.set(true);
         // FirebaseMessaging.getInstance() throws IllegalStateException when the host
         // hasn't configured google-services.json. Swallow it here so a missing-Firebase
         // config doesn't crash Builder.build()'s auto-subscribe path — the config
@@ -576,11 +781,17 @@ public class PushEngage {
                         } else {
                             // Get new FCM registration token
                             String token = task.getResult();
-                            Log.d(TAG, token);
+                            // The token itself is never logged: logcat ends up in crash reports
+                            // and shared bug reports.
+                            PELog.d(PESubsystem.FCM, "FCM token received");
                             if (!inst.prefs.getDeviceToken().equals(token) || inst.prefs.getSiteId() == 0
                                     || inst.prefs.getHash().isEmpty()) {
                                 inst.prefs.setDeviceToken(token);
                                 callAndroidSync();
+                            } else {
+                                // Already registered with this token: no sync this launch, so
+                                // this is where the setup checklist can print.
+                                reportSetupOnce(inst, PESyncOutcome.notNeeded());
                             }
                         }
                     }
@@ -594,9 +805,10 @@ public class PushEngage {
                 });
         } catch (IllegalStateException e) {
             inst.isFirebaseApiCallInProgress.set(false);
-            PELogger.error(
+            PELog.w(PESubsystem.FCM,
                     "FirebaseMessaging unavailable — google-services.json missing or invalid. Subscribe aborted.",
                     e);
+            reportSetupOnce(inst, PESyncOutcome.notAttempted("Firebase is not configured (google-services.json missing?)"));
         }
     }
 
@@ -729,11 +941,12 @@ public class PushEngage {
     public static void getSubscriptionStatus(PushEngageResponseCallback callback) {
         PushEngage inst = instance;
         if (callback == null) {
-            PELogger.error("Callback cannot be null for getSubscriptionStatus", null);
+            PELog.w(PESubsystem.SUBSCRIBE, "Callback cannot be null for getSubscriptionStatus; the call was ignored.");
             return;
         }
 
         if (inst == null || inst.context == null) {
+            if (inst == null) reportCalledBeforeBuild("getSubscriptionStatus");
             callback.onFailure(null, "SDK not initialized");
             return;
         }
@@ -752,28 +965,28 @@ public class PushEngage {
 
             // Check if site is active
             if (!PEConstants.ACTIVE.equalsIgnoreCase(siteStatus)) {
-                PELogger.debug("getSubscriptionStatus - site not active");
+                PELog.d(PESubsystem.SUBSCRIBE, "getSubscriptionStatus - site not active");
                 callback.onFailure(null, PEConstants.SITE_NOT_ACTIVE);
                 return;
             }
 
             // Check if manually unsubscribed
             if (isManuallyUnsubscribed) {
-                PELogger.debug("getSubscriptionStatus - manually unsubscribed");
+                PELog.d(PESubsystem.SUBSCRIBE, "getSubscriptionStatus - manually unsubscribed");
                 callback.onSuccess(false);
                 return;
             }
 
             // Check if subscriber hash exists
             if (TextUtils.isEmpty(subscriberHash)) {
-                PELogger.debug("getSubscriptionStatus - no subscriber hash, not subscribed yet");
+                PELog.d(PESubsystem.SUBSCRIBE, "getSubscriptionStatus - no subscriber hash, not subscribed yet");
                 callback.onSuccess(false);
                 return;
             }
 
             // Check notification permission status
             if ("denied".equals(notificationPermissionStatus)) {
-                PELogger.debug("getSubscriptionStatus - notification permission denied");
+                PELog.d(PESubsystem.SUBSCRIBE, "getSubscriptionStatus - notification permission denied");
                 callback.onFailure(null, "Notification permission not granted");
                 return;
             }
@@ -781,7 +994,7 @@ public class PushEngage {
             // If local data indicates subscribed (has hash, permission granted, not
             // manually unsubscribed, not deleted)
             if (!isSubscriberDeleted && "granted".equals(notificationPermissionStatus)) {
-                PELogger.debug("getSubscriptionStatus - local data indicates subscribed, returning true");
+                PELog.d(PESubsystem.SUBSCRIBE, "getSubscriptionStatus - local data indicates subscribed, returning true");
                 callback.onSuccess(true);
                 return;
             }
@@ -811,30 +1024,30 @@ public class PushEngage {
 
                             boolean isSubscribed = (hasUnsubscribed == 0) && (notificationDisabled == 0);
 
-                            PELogger.debug("getSubscriptionStatus - hasUnsubscribed: " + hasUnsubscribed +
+                            PELog.d(PESubsystem.SUBSCRIBE, "getSubscriptionStatus - hasUnsubscribed: " + hasUnsubscribed +
                                     ", notificationDisabled: " + notificationDisabled +
                                     ", result: isSubscribed: " + isSubscribed);
 
                             callback.onSuccess(isSubscribed);
                         } else {
-                            PELogger.error("getSubscriptionStatus - unexpected response format", null);
+                            PELog.w(PESubsystem.SUBSCRIBE, "getSubscriptionStatus - unexpected response format");
                             callback.onFailure(null, "Unexpected response format");
                         }
                     } catch (Exception e) {
-                        PELogger.error("getSubscriptionStatus - error parsing API response", e);
+                        PELog.w(PESubsystem.SUBSCRIBE, "getSubscriptionStatus - could not handle the API response (in the SDK or in your callback)", e);
                         callback.onFailure(null, "Error parsing subscription data");
                     }
                 }
 
                 @Override
                 public void onFailure(Integer errorCode, String errorMessage) {
-                    PELogger.error("getSubscriptionStatus - API call failed: " + errorMessage, null);
+                    PELog.d(PESubsystem.SUBSCRIBE, "getSubscriptionStatus - API call failed: " + errorMessage);
                     callback.onFailure(errorCode, errorMessage);
                 }
             });
 
         } catch (Exception e) {
-            PELogger.error("getSubscriptionStatus - unexpected error", e);
+            PELog.w(PESubsystem.SUBSCRIBE, "getSubscriptionStatus - unexpected error (in the SDK or in your callback)", e);
             callback.onFailure(null, "Failed to check subscription status: " + e.getMessage());
         }
     }
@@ -879,11 +1092,12 @@ public class PushEngage {
     public static void getSubscriptionNotificationStatus(PushEngageResponseCallback callback) {
         PushEngage inst = instance;
         if (callback == null) {
-            PELogger.error("Callback cannot be null for getSubscriptionNotificationStatus", null);
+            PELog.w(PESubsystem.SUBSCRIBE, "Callback cannot be null for getSubscriptionNotificationStatus; the call was ignored.");
             return;
         }
 
         if (inst == null || inst.context == null) {
+            if (inst == null) reportCalledBeforeBuild("getSubscriptionNotificationStatus");
             callback.onFailure(null, "SDK not initialized");
             return;
         }
@@ -902,20 +1116,20 @@ public class PushEngage {
                     // User can receive notifications only if subscribed AND has permission
                     boolean canReceiveNotifications = isSubscribed && hasNotificationPermission;
 
-                    PELogger.debug("getSubscriptionNotificationStatus - isSubscribed: " + isSubscribed +
+                    PELog.d(PESubsystem.SUBSCRIBE, "getSubscriptionNotificationStatus - isSubscribed: " + isSubscribed +
                             ", permissionStatus: " + permissionStatus +
                             ", canReceiveNotifications: " + canReceiveNotifications);
 
                     callback.onSuccess(canReceiveNotifications);
                 } catch (Exception e) {
-                    PELogger.error("getSubscriptionNotificationStatus - error processing subscription status", e);
+                    PELog.w(PESubsystem.SUBSCRIBE, "getSubscriptionNotificationStatus - error processing the subscription status (in the SDK or in your callback)", e);
                     callback.onFailure(null, "Error processing subscription status: " + e.getMessage());
                 }
             }
 
             @Override
             public void onFailure(Integer errorCode, String errorMessage) {
-                PELogger.error("getSubscriptionNotificationStatus - subscription check failed: " + errorMessage, null);
+                PELog.d(PESubsystem.SUBSCRIBE, "getSubscriptionNotificationStatus - subscription check failed: " + errorMessage);
                 callback.onFailure(errorCode, errorMessage);
             }
         });
@@ -961,11 +1175,12 @@ public class PushEngage {
     public static void getSubscriberId(PushEngageResponseCallback callback) {
         PushEngage inst = instance;
         if (callback == null) {
-            PELogger.error("Callback cannot be null for getSubscriberId", null);
+            PELog.w(PESubsystem.SUBSCRIBE, "Callback cannot be null for getSubscriberId; the call was ignored.");
             return;
         }
 
         if (inst == null || inst.context == null) {
+            if (inst == null) reportCalledBeforeBuild("getSubscriberId");
             callback.onFailure(null, "SDK not initialized");
             return;
         }
@@ -1036,6 +1251,7 @@ public class PushEngage {
     public static void unsubscribe(PushEngageResponseCallback callback) {
         PushEngage inst = instance;
         if (inst == null || inst.context == null) {
+            if (inst == null) reportCalledBeforeBuild("unsubscribe");
             if (callback != null) {
                 callback.onFailure(null, "SDK not initialized");
             }
@@ -1052,6 +1268,11 @@ public class PushEngage {
         // Check if user has a valid subscription to unsubscribe from
         String hash = inst.prefs.getHash();
         if (TextUtils.isEmpty(hash)) {
+            // Nothing to tell the server yet, but the choice must stick: without the flag,
+            // maybeAutoSubscribe, NetworkChangeReceiver and pending retries registered this
+            // device later (QA #58). A registration already in flight sees the flag when it
+            // is answered (callAddSubscriberAPI).
+            inst.prefs.setIsManuallyUnsubscribed(true);
             if (callback != null) {
                 callback.onSuccess(true);
             }
@@ -1074,14 +1295,26 @@ public class PushEngage {
                 @Override
                 public void onResponse(Call<NetworkResponse> call, Response<NetworkResponse> response) {
                     if (response.isSuccessful()) {
-                        PELogger.debug("User unsubscribed successfully");
+                        PELog.d(PESubsystem.SUBSCRIBE, "User unsubscribed successfully");
                         // Subscriber identity is no longer authoritative on this device.
                         inst.prefs.clearSubscriberFields();
                         if (callback != null) {
                             callback.onSuccess(true);
                         }
+                    } else if (response.code() == 404 && !PEHttpError.isNonApiResponse(response)) {
+                        // The server already deleted this subscriber, which is what unsubscribing
+                        // wants. Reverting the flag here left the user locally subscribed with a
+                        // dead hash, and the next BASE 404 re-registered them as active. A later
+                        // subscribe() gets the same 404 and registers a fresh subscriber. Only the
+                        // API's own 404 means that: an error page from a proxy, CDN or captive
+                        // portal never reached the server, so it fails below like any other error.
+                        PELog.d(PESubsystem.SUBSCRIBE, "Subscriber already removed on the server; unsubscribed");
+                        inst.prefs.clearSubscriberFields();
+                        if (callback != null) {
+                            callback.onSuccess(true);
+                        }
                     } else {
-                        PELogger.error("Unsubscribe API failed with response code: " + response.code(), null);
+                        PELog.d(PESubsystem.SUBSCRIBE, "Unsubscribe API failed with response code: " + response.code());
                         // Revert local changes on API failure
                         inst.prefs.setIsManuallyUnsubscribed(false);
                         if (callback != null) {
@@ -1092,7 +1325,7 @@ public class PushEngage {
 
                 @Override
                 public void onFailure(Call<NetworkResponse> call, Throwable t) {
-                    PELogger.error("Unsubscribe API call failed", new Exception(t));
+                    PELog.d(PESubsystem.SUBSCRIBE, "Unsubscribe API call failed", t);
                     // Revert local changes on API failure
                     inst.prefs.setIsManuallyUnsubscribed(false);
                     if (callback != null) {
@@ -1102,7 +1335,7 @@ public class PushEngage {
             });
 
         } catch (Exception e) {
-            PELogger.error("Error during unsubscribe", e);
+            PELog.w(PESubsystem.SUBSCRIBE, "Error during unsubscribe", e);
             // Revert local changes on error
             inst.prefs.setIsManuallyUnsubscribed(false);
             if (callback != null) {
@@ -1141,6 +1374,7 @@ public class PushEngage {
     public static void subscribe(ComponentActivity activity, PushEngageResponseCallback callback) {
         PushEngage inst = instance;
         if (inst == null || inst.context == null) {
+            if (inst == null) reportCalledBeforeBuild("subscribe");
             if (callback != null) {
                 callback.onFailure(null, "SDK not initialized");
             }
@@ -1161,7 +1395,7 @@ public class PushEngage {
             // If notification permission is granted AND we have subscriber data, call
             // update
             if ("granted".equals(permissionStatus) && !TextUtils.isEmpty(subscriberHash)) {
-                PELogger.debug(
+                PELog.d(PESubsystem.SUBSCRIBE,
                         "Permission granted and subscriber data exists - calling updateSubscriberStatus(status: 0)");
 
                 UpdateSubscriberStatusRequest request = new UpdateSubscriberStatusRequest(
@@ -1178,28 +1412,25 @@ public class PushEngage {
                             // Clear flags after successful subscription
                             inst.prefs.setIsManuallyUnsubscribed(false);
                             inst.prefs.setIsSubscriberDeleted(false);
-                            PELogger.debug("Manual subscription successful via update");
+                            PELog.d(PESubsystem.SUBSCRIBE, "Manual subscription successful via update");
                             if (callback != null) {
                                 callback.onSuccess(true);
                             }
                         } else if (response.code() == 404) {
                             // Handle 404 by retrying add subscriber process
-                            PELogger.debug("Received 404, retrying add subscriber process");
+                            PELog.d(PESubsystem.SUBSCRIBE, "Received 404, retrying add subscriber process");
                             inst.prefs.setIsManuallyUnsubscribed(false);
 
                             try {
-                                callAddSubscriberAPI();
-                                if (callback != null) {
-                                    callback.onSuccess(true);
-                                }
+                                addSubscriberForCallback(callback);
                             } catch (Exception e) {
-                                PELogger.error("Retrying to add subscriber failed", e);
+                                PELog.w(PESubsystem.SUBSCRIBE, "subscribe - re-registering after a 404 failed (in the SDK or in your callback)", e);
                                 if (callback != null) {
                                     callback.onFailure(null, "Failed to retry add subscriber: " + e.getMessage());
                                 }
                             }
                         } else {
-                            PELogger.error("Subscribe API failed with response code: " + response.code(), null);
+                            PELog.d(PESubsystem.SUBSCRIBE, "Subscribe API failed with response code: " + response.code());
                             if (callback != null) {
                                 callback.onFailure(response.code(), "Server error: " + response.code());
                             }
@@ -1208,7 +1439,7 @@ public class PushEngage {
 
                     @Override
                     public void onFailure(Call<NetworkResponse> call, Throwable t) {
-                        PELogger.error("Subscribe API call failed", new Exception(t));
+                        PELog.d(PESubsystem.SUBSCRIBE, "Subscribe API call failed", t);
                         if (callback != null) {
                             callback.onFailure(null, "Network error: " + t.getMessage());
                         }
@@ -1222,20 +1453,17 @@ public class PushEngage {
                         @Override
                         public void onPermissionResult(boolean granted, Error error) {
                             if (granted) {
-                                PELogger.debug("Notification permission granted, calling add subscriber.");
+                                PELog.d(PESubsystem.SUBSCRIBE, "Notification permission granted, calling add subscriber.");
                                 try {
-                                    callAddSubscriberAPI();
-                                    if (callback != null) {
-                                        callback.onSuccess(true);
-                                    }
+                                    addSubscriberForCallback(callback);
                                 } catch (Exception e) {
-                                    PELogger.error("Add subscriber failed after permission grant", e);
+                                    PELog.w(PESubsystem.SUBSCRIBE, "subscribe - add subscriber failed after the permission grant (in the SDK or in your callback)", e);
                                     if (callback != null) {
                                         callback.onFailure(null, "Failed to add subscriber: " + e.getMessage());
                                     }
                                 }
                             } else {
-                                PELogger.debug("Notification permission denied.");
+                                PELog.d(PESubsystem.SUBSCRIBE, "Notification permission denied.");
                                 if (callback != null) {
                                     callback.onFailure(null, "Notification permission denied.");
                                 }
@@ -1246,12 +1474,9 @@ public class PushEngage {
                 }
 
                 try {
-                    callAddSubscriberAPI();
-                    if (callback != null) {
-                        callback.onSuccess(true);
-                    }
+                    addSubscriberForCallback(callback);
                 } catch (Exception e) {
-                    PELogger.error("Add subscriber failed", e);
+                    PELog.w(PESubsystem.SUBSCRIBE, "subscribe - add subscriber failed (in the SDK or in your callback)", e);
                     if (callback != null) {
                         callback.onFailure(null, "Failed to add subscriber: " + e.getMessage());
                     }
@@ -1259,7 +1484,7 @@ public class PushEngage {
             }
 
         } catch (Exception e) {
-            PELogger.error("Error during subscribe", e);
+            PELog.w(PESubsystem.SUBSCRIBE, "subscribe - unexpected error (in the SDK or in your callback)", e);
             if (callback != null) {
                 callback.onFailure(null, "Failed to subscribe: " + e.getMessage());
             }
@@ -1267,19 +1492,74 @@ public class PushEngage {
     }
 
     /**
-     * Enables or disables logging for the PushEngage library based on the specified
-     * boolean value.
-     *
-     * @param shouldEnable A boolean value indicating whether logging should be
-     *                     enabled or
-     *                     disabled.
-     *
-     *                     Example usage:
-     *                     PushEngage.enableLogging(true);
-     *
+     * Starts a subscriber registration for {@code subscribe(activity, callback)} and reports
+     * success once the request is on its way (the server's answer is not awaited).
+     * <p>
+     * Without an FCM token or a site id (nothing has synced yet, e.g. the user denied the
+     * prompt at launch) subscriber/add would go out with an empty token and site_id 0: the API
+     * answers 400 and the SDK printed a false PE-2003 (QA #59). PEFirebaseMessagingService
+     * skips the same state. Then the token and sync path owns the registration:
+     * {@link #subscribe()} asks for the token and its sync registers the device. After a
+     * permission grant PEPermissionFragment has already started it, and subscribe() does not
+     * start a second token request (isFirebaseApiCallInProgress) or a second sync for the
+     * same App ID (syncInFlightFor).
      */
+    private static void addSubscriberForCallback(@Nullable PushEngageResponseCallback callback) {
+        PushEngage inst = instance;
+        if (inst != null && inst.prefs != null
+                && (TextUtils.isEmpty(inst.prefs.getDeviceToken()) || inst.prefs.getSiteId() == 0)) {
+            // An explicit subscribe after unsubscribe(): the sync does not register an
+            // unsubscribed device (QA #58), so the app's request lifts the flag first.
+            inst.prefs.setIsManuallyUnsubscribed(false);
+            PELog.d(PESubsystem.SUBSCRIBE, "No FCM token or site id yet; the sync that follows the token registers this device.");
+            subscribe();
+        } else {
+            callAddSubscriberAPI();
+        }
+        if (callback != null) callback.onSuccess(true);
+    }
+
+    /**
+     * Sets how much the SDK prints to logcat. Default: {@link PELogLevel#DEBUG} in
+     * debuggable builds, {@link PELogLevel#WARN} otherwise. Integration errors
+     * (wrong App ID, Firebase mismatch, …) print at WARN/ERROR, so they are visible
+     * without calling this. {@link PELogLevel#NONE} silences everything.
+     * On any build, {@code adb shell setprop log.tag.PushEngage VERBOSE} raises the
+     * level without a code change.
+     * <p>
+     * HTTP traffic: {@link PELogLevel#DEBUG} prints one line per request and per response
+     * (method, URL, status, time, size). {@link PELogLevel#VERBOSE} also prints request
+     * and response headers and bodies, which include the values you set (attributes,
+     * segments, trigger and goal data). FCM tokens, subscriber hashes and IDs, profile IDs,
+     * emails, phone numbers written with {@code +} and credential headers are masked in every
+     * line, and the standard personal fields ({@code phone}, {@code dob}, {@code first_name},
+     * {@code last_name}, {@code gender} and common spellings) are masked by name. Other
+     * attribute values print as sent, so use VERBOSE only while debugging.
+     */
+    public static void setLogLevel(@NonNull PELogLevel level) {
+        PELog.setLevel(level);
+    }
+
+    /**
+     * Routes SDK log lines to the host's own logger (Timber, Crashlytics, …), after
+     * level filtering and redaction. While a handler is set the SDK does not also
+     * print to logcat, so lines are not duplicated; {@code null} removes the handler
+     * and restores logcat. Can be called before {@code build()}.
+     * <p>
+     * The handler runs synchronously on the thread that produced the line, often the
+     * main thread. Keep it fast and do not block.
+     */
+    public static void setLogHandler(@Nullable PushEngageLogHandler handler) {
+        PELog.setHandler(handler);
+    }
+
+    /**
+     * @deprecated Use {@link #setLogLevel(PELogLevel)}. {@code true} is DEBUG;
+     * {@code false} (or {@code null}) restores the build default.
+     */
+    @Deprecated
     public static void enableLogging(Boolean shouldEnable) {
-        PELogger.enableLogging(shouldEnable);
+        PELog.setLevel(Boolean.TRUE.equals(shouldEnable) ? PELogLevel.DEBUG : null);
     }
 
     /**
@@ -1312,7 +1592,7 @@ public class PushEngage {
      *                 })
      */
     public static void automatedNotification(TriggerStatusType status, PushEngageResponseCallback callback) {
-        PushEngage inst = requireInstance(callback);
+        PushEngage inst = requireInstance("automatedNotification", callback);
         if (inst == null) return;
         inst.peManager.automatedNotification(status, callback);
     }
@@ -1364,7 +1644,7 @@ public class PushEngage {
      *                 })
      */
     public static void sendTriggerEvent(TriggerCampaign trigger, PushEngageResponseCallback callback) {
-        PushEngage inst = requireInstance(callback);
+        PushEngage inst = requireInstance("sendTriggerEvent", callback);
         if (inst == null) return;
         inst.peManager.sendTriggerEvent(trigger, callback);
     }
@@ -1412,7 +1692,7 @@ public class PushEngage {
      *                 })
      */
     public static void sendGoal(Goal goal, PushEngageResponseCallback callback) {
-        PushEngage inst = requireInstance(callback);
+        PushEngage inst = requireInstance("sendGoal", callback);
         if (inst == null) return;
         inst.peManager.sendGoal(goal, callback);
     }
@@ -1471,7 +1751,7 @@ public class PushEngage {
      *                 }
      */
     public static void trackEvent(TrackEvent event, PushEngageResponseCallback callback) {
-        PushEngage inst = requireInstance(callback);
+        PushEngage inst = requireInstance("trackEvent", callback);
         if (inst == null) return;
         if (event == null) {
             if (callback != null) callback.onFailure(400, "TrackEvent cannot be null");
@@ -1525,7 +1805,7 @@ public class PushEngage {
      *                 })
      */
     public static void addAlert(TriggerAlert alert, PushEngageResponseCallback callback) {
-        PushEngage inst = requireInstance(callback);
+        PushEngage inst = requireInstance("addAlert", callback);
         if (inst == null) return;
         inst.peManager.addAlert(alert, callback);
     }
@@ -1561,21 +1841,10 @@ public class PushEngage {
         }
     }
 
-    private static void fireConfigError(int code, String message) {
-        PELogger.error(message, null);
-        FcmConfigErrorListener listener = fcmConfigErrorListener;
-        if (listener != null) {
-            try {
-                listener.onFcmConfigError(code, message);
-            } catch (Throwable t) {
-                PELogger.error("FcmConfigErrorListener threw", t);
-            }
-        }
-    }
-
     /**
      * Runs the FCM-config validator with the provided server values and the local
-     * Firebase configuration. Logs and fires the listener for any mismatch.
+     * Firebase configuration. Reports any mismatch as a catalogued integration error
+     * (logged once per process, delivered to the error listener).
      *
      * <p>Visible to internal callers in sibling packages (e.g. {@code DataWorker})
      * so the weekly sync can detect dashboard drift between subscribes. Not part
@@ -1591,32 +1860,22 @@ public class PushEngage {
 
         if (result instanceof FcmConfigValidator.Result.SenderMismatch) {
             FcmConfigValidator.Result.SenderMismatch r = (FcmConfigValidator.Result.SenderMismatch) result;
-            fireConfigError(PEErrorCodes.FCM_SENDER_ID_MISMATCH,
-                    "FCM sender ID mismatch: google-services.json reports '" + r.getLocal()
-                            + "' but PushEngage dashboard has '" + r.getServer()
-                            + "'. Push notifications will not be delivered. Verify the Sender ID on your PushEngage dashboard matches your google-services.json.");
+            PELog.integrationError(PEError.FCM_SENDER_ID_MISMATCH, r.getLocal(), r.getServer());
             return true;
         }
         if (result instanceof FcmConfigValidator.Result.ProjectMismatch) {
             FcmConfigValidator.Result.ProjectMismatch r = (FcmConfigValidator.Result.ProjectMismatch) result;
-            fireConfigError(PEErrorCodes.FCM_PROJECT_ID_MISMATCH,
-                    "FCM project ID mismatch: google-services.json reports project_id='" + r.getLocal()
-                            + "' but PushEngage dashboard's service-account JSON is for project_id='" + r.getServer()
-                            + "'. Push notifications will not be delivered. Verify the service-account JSON uploaded to PushEngage belongs to the same Firebase project as your google-services.json.");
+            PELog.integrationError(PEError.FCM_PROJECT_ID_MISMATCH, r.getLocal(), r.getServer());
             return true;
         }
         if (result instanceof FcmConfigValidator.Result.BothMismatch) {
             FcmConfigValidator.Result.BothMismatch r = (FcmConfigValidator.Result.BothMismatch) result;
-            fireConfigError(PEErrorCodes.FCM_CONFIG_BOTH_MISMATCH,
-                    "FCM configuration mismatch: google-services.json reports sender_id='" + r.getLocalSender()
-                            + "', project_id='" + r.getLocalProject()
-                            + "' but PushEngage dashboard has sender_id='" + r.getServerSender()
-                            + "', project_id='" + r.getServerProject()
-                            + "'. Push notifications will not be delivered. Verify both the Sender ID and the service-account JSON on your PushEngage dashboard.");
+            PELog.integrationError(PEError.FCM_CONFIG_BOTH_MISMATCH,
+                    r.getLocalSender(), r.getLocalProject(), r.getServerSender(), r.getServerProject());
             return true;
         }
         if (result instanceof FcmConfigValidator.Result.FirebaseUnavailable) {
-            PELogger.debug("FCM config validation skipped: FirebaseApp not initialized");
+            PELog.d(PESubsystem.FCM, "FCM config validation skipped: FirebaseApp not initialized");
             return false;
         }
         // Match or Skipped: nothing to do
@@ -1628,22 +1887,56 @@ public class PushEngage {
     }
 
     /**
+     * Adds the App ID verdict to {@code reports} without reporting it: PE-1001 when it is
+     * missing or blank, PE-1002 when it is a placeholder, PE-1004 when it is usable but
+     * has characters no PushEngage App ID has (see {@link PEAppId#hasAppIdShape}). Returns true when the App ID is usable and should be stored.
+     */
+    private static boolean checkAppId(String appId, List<Runnable> reports) {
+        // Remembered for this process: a rejected placeholder is not stored, and sync, the
+        // weekly worker and the checklist must not then call the App ID "missing".
+        PEAppId.recordBuildVerdict(appId);
+        if (!isAppIdValid(appId)) {
+            reports.add(() -> PELog.integrationError(PEError.APP_ID_MISSING));
+            return false;
+        }
+        if (PEAppId.isPlaceholder(appId)) {
+            // Never persist a placeholder: every later sync would 404 against it.
+            reports.add(() -> PELog.integrationError(PEError.APP_ID_PLACEHOLDER, appId.trim()));
+            return false;
+        }
+        if (!PEAppId.hasAppIdShape(appId)) {
+            reports.add(() -> PELog.integrationError(PEError.APP_ID_UNEXPECTED_FORMAT, appId.trim()));
+        }
+        return true;
+    }
+
+    /**
      * Interprets a Firebase token-fetch failure. Fires {@code FCM_LOCAL_CONFIG_INVALID}
      * when Firebase Installations rejects the install with BAD_CONFIG (the
-     * google-services.json is invalid for this app per Firebase's records); for
-     * any other failure falls through to a generic error log so transient
-     * failures aren't misclassified.
+     * google-services.json is invalid for this app per Firebase's records). Any
+     * other failure first checks Google Play services (PE-3003 when it is missing,
+     * disabled or too old), then logs the failure at DEBUG, so transient failures
+     * aren't misclassified.
      */
     private static void handleFirebaseTokenFailure(Throwable ex) {
+        PushEngage inst = instance;
         if (ex instanceof FirebaseInstallationsException) {
             FirebaseInstallationsException fisEx = (FirebaseInstallationsException) ex;
             if (fisEx.getStatus() == FirebaseInstallationsException.Status.BAD_CONFIG) {
-                fireConfigError(PEErrorCodes.FCM_LOCAL_CONFIG_INVALID,
-                        "google-services.json appears to be invalid for this app: Firebase Installations rejected the request (BAD_CONFIG). Verify the file matches your applicationId and signing certificate.");
+                PELog.integrationError(PEError.FCM_LOCAL_CONFIG_INVALID);
+                reportSetupOnce(inst, PESyncOutcome.notAttempted("no FCM token (Firebase rejected the configuration)"));
                 return;
             }
         }
-        PELogger.error("Firebase token retrieval failed", ex);
+        if (inst != null && inst.context != null) {
+            // Without Google Play services FCM can never issue a token: say so once (PE-3003).
+            PEDeviceStateChecks.checkPlayServices(inst.context);
+        }
+        // Usually transient (offline, Play services busy); the next launch asks again. The
+        // actionable causes are reported above as PE-5003 / PE-3003.
+        PELog.d(PESubsystem.FCM, "Firebase token retrieval failed", ex);
+        // No token means no sync this launch: the checklist prints here.
+        reportSetupOnce(inst, PESyncOutcome.notAttempted("no FCM token"));
     }
 
     /**
@@ -1661,39 +1954,64 @@ public class PushEngage {
             // Fail loud, fail local: never let the SDK fire /sites/{site_key}/sync/android
             // with an empty path segment. Do not increment retry counters — retrying a
             // misconfiguration helps no one and amplifies the request flood we're fixing.
-            PELogger.error(
-                    "App ID is not configured. Call PushEngage.Builder().setAppId(\"YOUR_APP_ID\") during app startup. Sync request skipped.",
-                    null);
+            String placeholder = PEAppId.placeholderRejectedByBuild(siteKey);
+            if (placeholder != null) {
+                // build() was given a placeholder, said so (PE-1002) and stored nothing:
+                // PE-1001 "missing" would contradict what the app passed.
+                PELog.d(PESubsystem.SYNC, "Sync skipped: build() rejected the placeholder App ID \""
+                        + placeholder + "\" (PE-1002); no App ID is stored.");
+                reportSync(inst, PESyncOutcome.skipped("placeholder App ID"));
+                return;
+            }
+            PELog.integrationError(PEError.APP_ID_MISSING);
+            reportSync(inst, PESyncOutcome.skipped("no App ID"));
             return;
         }
-        PELogger.debug("Sync for SiteKey = " + siteKey + " called");
+        if (PEAppId.isPlaceholder(siteKey)) {
+            // Builder.build() never stores a placeholder, but an older SDK version did.
+            PELog.integrationError(PEError.APP_ID_PLACEHOLDER, siteKey.trim());
+            reportSync(inst, PESyncOutcome.skipped("placeholder App ID"));
+            return;
+        }
+        if (PEAppId.isRejectedBySync(siteKey)) {
+            // Already reported for this App ID; the same request gets the same answer.
+            PELog.d(PESubsystem.SYNC, "Sync skipped: the server rejected App ID \"" + siteKey.trim()
+                    + "\" earlier in this launch.");
+            reportSync(inst, PESyncOutcome.skipped("App ID rejected by the server"));
+            return;
+        }
+        PELog.d(PESubsystem.SYNC, "Sync for SiteKey = " + siteKey + " called");
         if (PEUtilities.checkNetworkConnection(inst.context)) {
+            // A different App ID (a new build()) takes over; the same one waits for its answer.
+            if (siteKey.equals(inst.syncInFlightFor.getAndSet(siteKey))) {
+                PELog.d(PESubsystem.SYNC, "Sync skipped: a sync for this App ID is already on its way.");
+                return;
+            }
             Call<AndroidSyncResponse> addRecordsResponseCall = RestClient.getBackendCdnClient(inst.context)
                     .androidSync(siteKey);
+            // Its outcome (or the registration it starts) prints the setup checklist.
+            inst.setupOutcomeInFlight.set(true);
             addRecordsResponseCall.enqueue(new Callback<AndroidSyncResponse>() {
                 @Override
                 public void onResponse(@NonNull Call<AndroidSyncResponse> call,
                         @NonNull Response<AndroidSyncResponse> response) {
+                    inst.syncInFlightFor.compareAndSet(siteKey, null);
                     if (response.isSuccessful()) {
-                        AndroidSyncResponse androidSyncResponse = response.body();
-                        if (androidSyncResponse.getData().getSiteStatus().equalsIgnoreCase(PEConstants.ACTIVE)) {
+                        // This callback runs on the host's main thread: an empty (204) or
+                        // incomplete body must not be dereferenced, or the host app crashes.
+                        AndroidSyncResponse.Data syncData = PESyncResponse.usableData(response.body());
+                        if (syncData == null) {
+                            PELog.w(PESubsystem.SYNC, "Sync response was empty or incomplete; treating it as a failed sync.");
+                            boolean retrying = retrySync(call);
+                            reportSync(inst, PESyncOutcome.unusableResponse(retrying));
+                            return;
+                        }
+                        if (syncData.getSiteStatus().equalsIgnoreCase(PEConstants.ACTIVE)) {
                             /*
                              * Updates preferences with the received server data.
                              */
-                            inst.prefs.setBackendUrl(androidSyncResponse.getData().getApi().getBackend());
-                            inst.prefs.setBackendCdnUrl(androidSyncResponse.getData().getApi().getBackendCdn());
-                            inst.prefs.setAnalyticsUrl(androidSyncResponse.getData().getApi().getAnalytics());
-                            inst.prefs.setTriggerUrl(androidSyncResponse.getData().getApi().getTrigger());
-                            inst.prefs.setOptinUrl(androidSyncResponse.getData().getApi().getOptin());
-                            inst.prefs.setLoggerUrl(androidSyncResponse.getData().getApi().getLog());
-                            inst.prefs.setSiteId(androidSyncResponse.getData().getSiteId());
-                            inst.prefs.setProjectId(androidSyncResponse.getData().getFirebaseSenderId());
-                            inst.prefs.setFirebaseProjectId(androidSyncResponse.getData().getFirebaseProjectId());
-                            inst.prefs.setDeleteOnNotificationDisable(
-                                    androidSyncResponse.getData().getDeleteOnNotificationDisable());
-                            inst.prefs.setSiteStatus(androidSyncResponse.getData().getSiteStatus());
-                            inst.prefs.setGeoFetch(androidSyncResponse.getData().getGeoLocationEnabled());
-                            inst.prefs.setEu(androidSyncResponse.getData().getIsEu());
+                            PESyncResponse.applyActiveSite(syncData, inst.prefs);
+                            inst.siteSyncRetryCount.set(0);
 
                             // Sync-time authoritative FCM-config check. On mismatch:
                             // logs, fires the listener, and skips the subscriber/add
@@ -1703,8 +2021,8 @@ public class PushEngage {
                             // isSubscriberDeleted) still run so the SDK's state
                             // reporting stays consistent.
                             boolean configMismatch = runConfigValidation(
-                                    androidSyncResponse.getData().getFirebaseSenderId(),
-                                    androidSyncResponse.getData().getFirebaseProjectId());
+                                    syncData.getFirebaseSenderId(),
+                                    syncData.getFirebaseProjectId());
 
                             /*
                              * Checks if notifications are enabled and processes subscriber data
@@ -1715,65 +2033,215 @@ public class PushEngage {
                             boolean areNotificationsEnabled = notificationManagerCompat.areNotificationsEnabled();
                             long longVal = areNotificationsEnabled ? 0 : 1;
                             inst.prefs.setIsNotificationDisabled(longVal);
+                            // The app unsubscribed this device (unsubscribe()), possibly after
+                            // this sync or its retry was scheduled: registering would undo that
+                            // (QA #58). Only subscribe(activity, callback) registers it again.
+                            boolean unsubscribed = inst.prefs.isManuallyUnsubscribed();
+                            if (unsubscribed) {
+                                PELog.d(PESubsystem.SYNC, "Registration skipped: the app unsubscribed this device.");
+                            }
+                            boolean registering = false;
                             if (!areNotificationsEnabled) {
                                 if (!inst.prefs.getDeleteOnNotificationDisable()) {
-                                    if (!configMismatch) {
+                                    if (!configMismatch && !unsubscribed) {
                                         callAddSubscriberAPI();
+                                        registering = true;
                                     }
                                 } else {
                                     inst.prefs.setIsSubscriberDeleted(true);
                                 }
                             } else {
-                                if (!configMismatch) {
+                                if (!configMismatch && !unsubscribed) {
                                     callAddSubscriberAPI();
+                                    registering = true;
                                 }
+                            }
+                            // A registration reports the checklist when its result is in,
+                            // so "Subscribed" is not shown as missing while it is in flight;
+                            // the sync's own outcome is recorded for it.
+                            if (registering) {
+                                inst.recordFirstSyncOutcome(PESyncOutcome.ok());
+                            } else {
+                                reportSync(inst, PESyncOutcome.ok());
                             }
                         } else {
                             /*
                              * Handles server response indicating non-active site status.
                              */
                             inst.prefs.setIsSubscriberDeleted(true);
-                            PELogger.debug("Site Status = " + androidSyncResponse.getData().getSiteStatus());
+                            PELog.integrationErrorKeyed(PEError.SITE_INACTIVE, siteKey, siteKey,
+                                    syncData.getSiteStatus());
+                            // The request worked; the "Site status" row shows the problem.
+                            reportSync(inst, PESyncOutcome.ok());
                         }
+                    } else if (PEHttpError.isConfigurationError(response)) {
+                        // A 4xx from the API means the request itself is wrong (unknown App
+                        // ID, bad site): the same request seconds later gets the same answer,
+                        // so it is reported once per App ID per process and not sent again in
+                        // this launch (PEAppId.isRejectedBySync, above). The next launch tries
+                        // again, and the developer sees the error on every launch until it is
+                        // fixed. RestClient's 404 re-registration interceptor does not see this
+                        // response: it only acts on the BASE host, and sync uses BASE_CDN.
+                        PEHttpError.reportSyncRejection(siteKey, response);
+                        reportSync(inst, PESyncOutcome.rejected(response.code()));
                     } else {
-                        inst.siteSyncRetryCount++;
-                        if (inst.siteSyncRetryCount <= RETRY_COUNT) {
-                            final Callback<AndroidSyncResponse> callback = this;
-                            new Timer().schedule(new TimerTask() {
-                                @Override
-                                public void run() {
-                                    call.clone().enqueue(callback);
-                                }
-                            }, DELAY);// 3 minutes delay
-                        }
+                        // A 5xx, a transient 4xx (408, 429, ...) or a non-API response (an
+                        // error page from a CDN, WAF, captive portal or proxy): operational,
+                        // nothing to do with the App ID.
+                        PELog.d(PESubsystem.SYNC, "Sync failed with " + PEHttpError.describe(response) + "; will retry.");
+                        boolean retrying = retrySync(call);
+                        reportSync(inst, PESyncOutcome.httpFailed(PEHttpError.describe(response), retrying));
                     }
                 }
 
                 @Override
                 public void onFailure(@NonNull Call<AndroidSyncResponse> call, @NonNull Throwable t) {
-                    inst.siteSyncRetryCount++;
-                    if (inst.siteSyncRetryCount <= RETRY_COUNT) {
+                    inst.syncInFlightFor.compareAndSet(siteKey, null);
+                    PELog.d(PESubsystem.SYNC, "Sync network failure; will retry.", t);
+                    boolean retrying = retrySync(call);
+                    reportSync(inst, PESyncOutcome.networkError(retrying));
+                }
+
+                /**
+                 * Bounded retry shared by HTTP errors, network failures and unusable bodies.
+                 * Returns whether a retry was scheduled (false once retries are used up).
+                 */
+                private boolean retrySync(Call<AndroidSyncResponse> call) {
+                    if (inst.siteSyncRetryCount.incrementAndGet() <= RETRY_COUNT) {
                         final Callback<AndroidSyncResponse> callback = this;
-                        new Timer().schedule(new TimerTask() {
-                            @Override
-                            public void run() {
+                        retryScheduler.schedule(() -> {
+                            if (retryStillWanted(inst, siteKey, PESubsystem.SYNC, "Sync")) {
+                                inst.syncInFlightFor.set(siteKey);
                                 call.clone().enqueue(callback);
                             }
-                        }, DELAY);// 3 minutes delay
+                        }, DELAY);
+                        return true;
                     }
+                    PELog.integrationErrorKeyed(PEError.SERVER_UNREACHABLE, "sync/android",
+                            RETRY_COUNT + 1, "sync/android");
+                    return false;
                 }
             });
         } else {
-            inst.siteSyncRetryCount++;
-            if (inst.siteSyncRetryCount <= RETRY_COUNT) {
-                new Timer().schedule(new TimerTask() {
-                    @Override
-                    public void run() {
+            boolean retrying = inst.siteSyncRetryCount.incrementAndGet() <= RETRY_COUNT;
+            if (retrying) {
+                retryScheduler.schedule(() -> {
+                    if (retryStillWanted(inst, siteKey, PESubsystem.SYNC, "Sync")) {
                         callAndroidSync();
                     }
-                }, DELAY);// 3 minutes delay
+                }, DELAY);
+            } else {
+                // Same key as the online branches: one PE-2004 per endpoint per process.
+                PELog.integrationErrorKeyed(PEError.SERVER_UNREACHABLE, "sync/android",
+                        RETRY_COUNT + 1, "sync/android: no network connection");
             }
+            reportSync(inst, PESyncOutcome.noNetwork(retrying));
         }
+    }
+
+    /**
+     * Prints the setup checklist ({@link PESetupReport}) at DEBUG, once per process, from
+     * whichever launch path first knows how this launch went, with {@code syncOutcome} as
+     * its "Sync" row:
+     * <ul>
+     * <li>the first sync attempt's result: a response or network failure (even one that
+     *     will be retried), no network, or an unusable App ID ({@link #reportSync});
+     * <li>a registration that sync started: its result, so "Subscribed" reflects it, with
+     *     the sync's recorded outcome;
+     * <li>a launch that starts no sync: maybeAutoSubscribe() (already registered, permission
+     *     not granted, unsubscribed by the app), subscribe() (no google-services.json, or
+     *     already registered with the same token), or an FCM token failure;
+     * <li>otherwise build()'s one-shot fallback after {@link #SETUP_REPORT_FALLBACK_MS}.
+     * </ul>
+     * {@code null} prints "no result yet". Never called under INIT_LOCK.
+     */
+    private static void reportSetupOnce(PushEngage inst, @Nullable PESyncOutcome syncOutcome) {
+        if (inst != null) {
+            // Every outcome of a token request, sync or registration comes through here.
+            inst.setupOutcomeInFlight.set(false);
+        }
+        if (inst != null && inst.context != null && inst.prefs != null) {
+            PESetupReport.logOnce(inst.context, inst.prefs,
+                    syncOutcome != null ? syncOutcome : inst.firstSyncOutcome);
+        }
+    }
+
+    /** A sync attempt's outcome: recorded if it is the first, then the checklist (once). */
+    private static void reportSync(PushEngage inst, PESyncOutcome outcome) {
+        inst.recordFirstSyncOutcome(outcome);
+        reportSetupOnce(inst, inst.firstSyncOutcome);
+    }
+
+    /** Keeps the first sync attempt's outcome for a checklist printed later (by a registration). */
+    private void recordFirstSyncOutcome(PESyncOutcome outcome) {
+        synchronized (this) {
+            if (firstSyncOutcome == null) firstSyncOutcome = outcome;
+        }
+    }
+
+    /**
+     * Whether a retry scheduled for {@code siteKey} should still run when its delay is up.
+     * Not if the App ID changed since (a re-init with another key: the retry would send the
+     * old one). A stale retry is dropped, never re-aimed at the current key.
+     */
+    private static boolean retryStillWanted(PushEngage inst, String siteKey, PESubsystem sub, String what) {
+        PEPrefs prefs = inst.prefs;
+        if (prefs == null) return false;
+        if (!TextUtils.equals(siteKey, prefs.getSiteKey())) {
+            PELog.d(sub, what + " retry dropped: the App ID changed after it was scheduled.");
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * {@link #retryStillWanted} for a subscriber/add retry, which is also pointless once the
+     * user has unsubscribed since this registration started ({@code unsubscribe()}:
+     * re-registering would undo it) or another registration has stored a new subscriber hash
+     * meanwhile. Only an unsubscribe during the wait counts: the flag may already be set when
+     * the registration starts (subscribe(activity, callback) after unsubscribe(), via the
+     * permission prompt), and that registration's retry must still run.
+     */
+    private static boolean addSubscriberRetryStillWanted(PushEngage inst, String siteKey, String hashAtStart,
+            boolean unsubscribedAtStart) {
+        if (!retryStillWanted(inst, siteKey, PESubsystem.SUBSCRIBE, "subscriber/add")) return false;
+        if (!unsubscribedAtStart && inst.prefs.isManuallyUnsubscribed()) {
+            PELog.d(PESubsystem.SUBSCRIBE, "subscriber/add retry dropped: the user unsubscribed.");
+            return false;
+        }
+        String hash = inst.prefs.getHash();
+        if (!TextUtils.isEmpty(hash) && !TextUtils.equals(hash, hashAtStart)) {
+            PELog.d(PESubsystem.SUBSCRIBE, "subscriber/add retry dropped: the device was registered meanwhile.");
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Sends the "unsubscribed" status update {@link #unsubscribe} sends, for a subscriber the
+     * server created after the user had unsubscribed (a registration that was already in
+     * flight). Best effort: a failure is logged and the local flag stays set either way, so
+     * nothing on this device registers the user again until the app calls subscribe().
+     */
+    private static void sendUnsubscribedStatus(PushEngage inst, String hash) {
+        UpdateSubscriberStatusRequest request = new UpdateSubscriberStatusRequest(
+                inst.prefs.getSiteId(),
+                hash,
+                1L, // 1 = unsubscribed
+                inst.prefs.getDeleteOnNotificationDisable());
+        RestClient.getBackendClient(inst.context).updateSubscriberStatus(request).enqueue(new Callback<NetworkResponse>() {
+            @Override
+            public void onResponse(@NonNull Call<NetworkResponse> call, @NonNull Response<NetworkResponse> response) {
+                if (!response.isSuccessful()) {
+                    PELog.d(PESubsystem.SUBSCRIBE, "Unsubscribed status update failed with " + PEHttpError.describe(response));
+                }
+            }
+
+            @Override
+            public void onFailure(@NonNull Call<NetworkResponse> call, @NonNull Throwable t) {
+                PELog.d(PESubsystem.SUBSCRIBE, "Unsubscribed status update failed", t);
+            }
+        });
     }
 
     private static Boolean isTablet() {
@@ -1790,6 +2258,17 @@ public class PushEngage {
     public static void callAddSubscriberAPI() {
         PushEngage inst = requireInstance("callAddSubscriberAPI");
         if (inst == null) return;
+        // The App ID this registration is for: a retry is dropped if the stored key has
+        // changed by the time it runs.
+        final String siteKey = inst.prefs.getSiteKey();
+        // The hash when this registration started: a retry is dropped if another registration
+        // stored a new one meanwhile. A hash that was already stored is not enough: the
+        // daily worker and subscribe(activity, callback) re-register a subscriber the server
+        // deleted while its old hash is still in prefs, and those retries must still run.
+        final String hashAtStart = inst.prefs.getHash();
+        // Whether the user had unsubscribed when this registration started: a retry is
+        // dropped only if they unsubscribe while it waits.
+        final boolean unsubscribedAtStart = inst.prefs.isManuallyUnsubscribed();
         String timeZone = PEUtilities.getTimeZone();
         String language = Locale.getDefault().getLanguage();
         String device = "";
@@ -1822,24 +2301,57 @@ public class PushEngage {
                 @Override
                 public void onResponse(@NonNull Call<AddSubscriberResponse> call,
                         @NonNull Response<AddSubscriberResponse> response) {
-                    if (response.isSuccessful()) {
-                        AddSubscriberResponse addSubscriberResponse = response.body();
-                        inst.prefs.setHash(addSubscriberResponse.getData().getSubscriberHash());
+                    // Main-thread callback: a 2xx with an empty body or no hash is a failed
+                    // registration, not something to dereference.
+                    String subscriberHash = response.isSuccessful() ? PESyncResponse.usableHash(response.body()) : null;
+                    if (subscriberHash != null) {
+                        inst.prefs.setHash(subscriberHash);
                         inst.prefs.setIsSubscriberDeleted(false);
-                        inst.prefs.setIsManuallyUnsubscribed(false);
+                        if (!unsubscribedAtStart && inst.prefs.isManuallyUnsubscribed()) {
+                            // The user unsubscribed while this registration was in flight, so
+                            // the server now has an active subscriber they opted out of (QA
+                            // #58). Clearing the flag here undid the unsubscribe. Instead the
+                            // flag stays, the hash is kept (so a later subscribe() reactivates
+                            // this subscriber rather than creating another), and the server is
+                            // sent the same status update unsubscribe() sends.
+                            PELog.d(PESubsystem.SUBSCRIBE,
+                                    "Registration answered after the app unsubscribed; marking it unsubscribed.");
+                            sendUnsubscribedStatus(inst, subscriberHash);
+                        } else {
+                            // A registration started while the flag was already set is an
+                            // explicit subscribe(activity, callback): it clears the flag.
+                            inst.prefs.setIsManuallyUnsubscribed(false);
+                        }
+                        inst.addSubscribeRetryCount.set(0);
                         enableWeeklyDataSync();
                         enableDailyDataSync();
+                    } else if (PEHttpError.isConfigurationError(response)) {
+                        // A 4xx from the API means the request itself is wrong; retrying sends
+                        // the same rejected body. Report the server's reason once per App ID per
+                        // process and stop for this launch; the next launch tries again.
+                        // RestClient's 404 re-registration interceptor skips subscriber/add
+                        // (isSubscriberAddRequest), so a 404 arrives here unchanged and is
+                        // reported like any other 4xx. No remote ErrorLogRequest either (it is
+                        // for exhausted retries only).
+                        PELog.integrationErrorKeyed(PEError.SUBSCRIBER_REJECTED, siteKey, response.code(),
+                                PEHttpError.serverMessage(response));
                     } else {
-                        inst.addSubscribeRetryCount++;
-                        if (inst.addSubscribeRetryCount <= RETRY_COUNT) {
+                        // A 5xx, a transient 4xx (408, 429, ...), a non-API response from a CDN,
+                        // WAF, captive portal or proxy, or a 2xx without a usable hash: retry.
+                        int attempt = inst.addSubscribeRetryCount.incrementAndGet();
+                        if (attempt <= RETRY_COUNT) {
+                            PELog.d(PESubsystem.SUBSCRIBE, "subscriber/add failed (" + PEHttpError.describe(response)
+                                    + (response.isSuccessful() ? ", no subscriber hash" : "")
+                                    + "); retry " + attempt + " of " + RETRY_COUNT);
                             final Callback<AddSubscriberResponse> callback = this;
-                            new Timer().schedule(new TimerTask() {
-                                @Override
-                                public void run() {
+                            retryScheduler.schedule(() -> {
+                                if (addSubscriberRetryStillWanted(inst, siteKey, hashAtStart, unsubscribedAtStart)) {
                                     call.clone().enqueue(callback);
                                 }
-                            }, DELAY);// 3 minutes delay
+                            }, DELAY);
                         } else {
+                            PELog.integrationErrorKeyed(PEError.SERVER_UNREACHABLE, "subscriber/add",
+                                    RETRY_COUNT + 1, "subscriber/add HTTP " + response.code());
                             String jsonStr = gson.toJson(response.body());
                             ErrorLogRequest errorLogRequest = new ErrorLogRequest();
                             ErrorLogRequest.Data data = errorLogRequest.new Data("callAddSubscriberAPI",
@@ -1850,20 +2362,25 @@ public class PushEngage {
                             PEUtilities.addLogs(inst.context, TAG, errorLogRequest);
                         }
                     }
+                    reportSetupOnce(inst, null);
                 }
 
                 @Override
                 public void onFailure(@NonNull Call<AddSubscriberResponse> call, @NonNull Throwable t) {
-                    inst.addSubscribeRetryCount++;
-                    if (inst.addSubscribeRetryCount <= RETRY_COUNT) {
+                    int attempt = inst.addSubscribeRetryCount.incrementAndGet();
+                    if (attempt <= RETRY_COUNT) {
+                        PELog.d(PESubsystem.SUBSCRIBE, "subscriber/add network failure; retry " + attempt
+                                + " of " + RETRY_COUNT, t);
                         final Callback<AddSubscriberResponse> callback = this;
-                        new Timer().schedule(new TimerTask() {
-                            @Override
-                            public void run() {
+                        retryScheduler.schedule(() -> {
+                            if (addSubscriberRetryStillWanted(inst, siteKey, hashAtStart, unsubscribedAtStart)) {
                                 call.clone().enqueue(callback);
                             }
-                        }, DELAY);// 3 minutes delay
+                        }, DELAY);
                     } else {
+                        // Same key as the HTTP branch: one PE-2004 per endpoint per process.
+                        PELog.integrationErrorKeyed(PEError.SERVER_UNREACHABLE, "subscriber/add",
+                                RETRY_COUNT + 1, String.valueOf(t));
                         ErrorLogRequest errorLogRequest = new ErrorLogRequest();
                         ErrorLogRequest.Data data = errorLogRequest.new Data("callAddSubscriberAPI", inst.prefs.getHash(),
                                 PEConstants.MOBILE, PEUtilities.getTimeZone(), t.getMessage());
@@ -1872,18 +2389,22 @@ public class PushEngage {
                         errorLogRequest.setData(data);
                         PEUtilities.addLogs(inst.context, TAG, errorLogRequest);
                     }
+                    reportSetupOnce(inst, null);
                 }
             });
         } else {
-            inst.addSubscribeRetryCount++;
-            if (inst.addSubscribeRetryCount <= RETRY_COUNT) {
-                new Timer().schedule(new TimerTask() {
-                    @Override
-                    public void run() {
+            if (inst.addSubscribeRetryCount.incrementAndGet() <= RETRY_COUNT) {
+                retryScheduler.schedule(() -> {
+                    if (addSubscriberRetryStillWanted(inst, siteKey, hashAtStart, unsubscribedAtStart)) {
                         callAddSubscriberAPI();
                     }
-                }, DELAY);// 3 minutes delay
+                }, DELAY);
+            } else {
+                // Same key as the online branches: one PE-2004 per endpoint per process.
+                PELog.integrationErrorKeyed(PEError.SERVER_UNREACHABLE, "subscriber/add",
+                        RETRY_COUNT + 1, "subscriber/add: no network connection");
             }
+            reportSetupOnce(inst, null);
         }
     }
 
@@ -1933,10 +2454,10 @@ public class PushEngage {
                 .setBackoffCriteria(BackoffPolicy.LINEAR, PeriodicWorkRequest.MIN_BACKOFF_MILLIS, TimeUnit.MILLISECONDS)
                 .build();
 
-        WorkManager.getInstance(inst.context).enqueueUniquePeriodicWork(
-                PEConstants.WEEKLY_SYNC_DATA,
-                ExistingPeriodicWorkPolicy.KEEP,
-                periodicSyncDataWork);
+        enqueuePeriodicWork(inst.context, PEConstants.WEEKLY_SYNC_DATA, periodicSyncDataWork,
+                "weekly-sync-schedule",
+                "Weekly site sync is not scheduled because WorkManager is not initialized; "
+                        + "PushEngage site settings are not refreshed in the background.");
     }
 
     /**
@@ -1976,11 +2497,31 @@ public class PushEngage {
          * Enqueues the unique periodic work request with a specific tag and existing
          * periodic work policy.
          */
-        WorkManager.getInstance(inst.context).enqueueUniquePeriodicWork(
-                PEConstants.DAILY_SYNC_DATA,
-                ExistingPeriodicWorkPolicy.KEEP,
-                periodicSyncDataWork);
+        enqueuePeriodicWork(inst.context, PEConstants.DAILY_SYNC_DATA, periodicSyncDataWork,
+                "daily-sync-schedule",
+                "Notification permission check is not scheduled because WorkManager is not initialized; "
+                        + "PushEngage is not told when the user turns notifications off or on in system settings.");
+    }
 
+    /**
+     * Enqueues {@code request} as unique periodic work, keeping an existing one. Called from
+     * subscriber/add's main-thread callback, so it must not throw: WorkManager.getInstance
+     * throws IllegalStateException when the host removed WorkManager's default initializer
+     * and does not initialize it itself. That is a host integration problem the host can fix,
+     * so it is a WARN, once per worker per process; registration itself still succeeds.
+     */
+    private static void enqueuePeriodicWork(Context context, String uniqueName, PeriodicWorkRequest request,
+            String warnKey, String warning) {
+        try {
+            WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+                    uniqueName, ExistingPeriodicWorkPolicy.KEEP, request);
+        } catch (IllegalStateException e) {
+            PELog.wOnce(PESubsystem.SYNC, warnKey, warning + "\n"
+                    + "Fix: if you removed WorkManager's default initializer from your manifest, "
+                    + "implement Configuration.Provider in your Application", e);
+        } catch (Exception e) {
+            PELog.d(PESubsystem.SYNC, "Could not schedule " + uniqueName + " (WorkManager)", e);
+        }
     }
 
     /**
@@ -1996,7 +2537,7 @@ public class PushEngage {
      *                 if successful.
      */
     public static void getSubscriberDetails(List<String> values, PushEngageResponseCallback callback) {
-        PushEngage inst = requireInstance(callback);
+        PushEngage inst = requireInstance("getSubscriberDetails", callback);
         if (inst == null) return;
         String validationResult = PEUtilities.apiPreValidate(inst.context);
         if (validationResult.equalsIgnoreCase(PEConstants.VALID)) {
@@ -2040,7 +2581,7 @@ public class PushEngage {
      *                 attributes if successful.
      */
     public static void getSubscriberAttributes(PushEngageResponseCallback callback) {
-        PushEngage inst = requireInstance(callback);
+        PushEngage inst = requireInstance("getSubscriberAttributes", callback);
         if (inst == null) return;
         String validationResult = PEUtilities.apiPreValidate(inst.context);
         if (validationResult.equalsIgnoreCase(PEConstants.VALID)) {
@@ -2098,7 +2639,7 @@ public class PushEngage {
      *                 success or failure callbacks.
      */
     public static void deleteSubscriberAttributes(List<String> values, PushEngageResponseCallback callback) {
-        PushEngage inst = requireInstance(callback);
+        PushEngage inst = requireInstance("deleteSubscriberAttributes", callback);
         if (inst == null) return;
         String validationResult = PEUtilities.apiPreValidate(inst.context);
         if (validationResult.equalsIgnoreCase(PEConstants.VALID)) {
@@ -2153,7 +2694,7 @@ public class PushEngage {
      *                 success or failure callbacks.
      */
     public static void addSubscriberAttributes(JSONObject obj, PushEngageResponseCallback callback) {
-        PushEngage inst = requireInstance(callback);
+        PushEngage inst = requireInstance("addSubscriberAttributes", callback);
         if (inst == null) return;
         String validationResult = PEUtilities.apiPreValidate(inst.context);
         if (validationResult.equalsIgnoreCase(PEConstants.VALID)) {
@@ -2212,7 +2753,7 @@ public class PushEngage {
      *                 success or failure callbacks.
      */
     public static void setSubscriberAttributes(JSONObject obj, PushEngageResponseCallback callback) {
-        PushEngage inst = requireInstance(callback);
+        PushEngage inst = requireInstance("setSubscriberAttributes", callback);
         if (inst == null) return;
         String validationResult = PEUtilities.apiPreValidate(inst.context);
         if (validationResult.equalsIgnoreCase(PEConstants.VALID)) {
@@ -2269,7 +2810,7 @@ public class PushEngage {
      *                  success or failure callbacks.
      */
     public static void addProfileId(String profileId, PushEngageResponseCallback callback) {
-        PushEngage inst = requireInstance(callback);
+        PushEngage inst = requireInstance("addProfileId", callback);
         if (inst == null) return;
         String validationResult = PEUtilities.apiPreValidate(inst.context);
         if (validationResult.equalsIgnoreCase(PEConstants.VALID)) {
@@ -2335,7 +2876,7 @@ public class PushEngage {
      *                 May be null.
      */
     public static void identify(JSONObject fields, PushEngageResponseCallback callback) {
-        PushEngage inst = requireInstance(callback);
+        PushEngage inst = requireInstance("identify", callback);
         if (inst == null) return;
         PESubscriberFieldsHandler.INSTANCE.identify(inst.context, inst.prefs, fields, callback);
     }
@@ -2370,7 +2911,7 @@ public class PushEngage {
      *                   delivery. May be null.
      */
     public static void logout(List<String> fieldNames, PushEngageResponseCallback callback) {
-        PushEngage inst = requireInstance(callback);
+        PushEngage inst = requireInstance("logout", callback);
         if (inst == null) return;
         PESubscriberFieldsHandler.INSTANCE.logout(inst.context, inst.prefs, fieldNames, callback);
     }
@@ -2399,7 +2940,7 @@ public class PushEngage {
      *                  success or failure callbacks.
      */
     public static void addSegment(List<String> segmentId, PushEngageResponseCallback callback) {
-        PushEngage inst = requireInstance(callback);
+        PushEngage inst = requireInstance("addSegment", callback);
         if (inst == null) return;
         String validationResult = PEUtilities.apiPreValidate(inst.context);
         if (validationResult.equalsIgnoreCase(PEConstants.VALID)) {
@@ -2457,7 +2998,7 @@ public class PushEngage {
      *                  success or failure callbacks.
      */
     public static void removeSegment(List<String> segmentId, PushEngageResponseCallback callback) {
-        PushEngage inst = requireInstance(callback);
+        PushEngage inst = requireInstance("removeSegment", callback);
         if (inst == null) return;
         String validationResult = PEUtilities.apiPreValidate(inst.context);
         if (validationResult.equalsIgnoreCase(PEConstants.VALID)) {
@@ -2521,7 +3062,7 @@ public class PushEngage {
      */
     public static void addDynamicSegment(List<AddDynamicSegmentRequest.Segment> segments,
             PushEngageResponseCallback callback) {
-        PushEngage inst = requireInstance(callback);
+        PushEngage inst = requireInstance("addDynamicSegment", callback);
         if (inst == null) return;
         String validationResult = PEUtilities.apiPreValidate(inst.context);
         if (validationResult.equalsIgnoreCase(PEConstants.VALID)) {
@@ -2560,7 +3101,7 @@ public class PushEngage {
      * @param callback
      */
     private static void getSegmentHashArray(String segmentId, PushEngageResponseCallback callback) {
-        PushEngage inst = requireInstance(callback);
+        PushEngage inst = requireInstance("getSegmentHashArray", callback);
         if (inst == null) return;
         String validationResult = PEUtilities.apiPreValidate(inst.context);
         if (validationResult.equalsIgnoreCase(PEConstants.VALID)) {
@@ -2598,7 +3139,7 @@ public class PushEngage {
      * @param callback
      */
     private static void checkSubscriberHash(PushEngageResponseCallback callback) {
-        PushEngage inst = requireInstance(callback);
+        PushEngage inst = requireInstance("checkSubscriberHash", callback);
         if (inst == null) return;
         String validationResult = PEUtilities.apiPreValidate(inst.context);
         if (validationResult.equalsIgnoreCase(PEConstants.VALID)) {
@@ -2645,7 +3186,7 @@ public class PushEngage {
      */
     public static void triggerIAMEvent(String eventName, Map<String, Object> parameters,
             PushEngageResponseCallback callback) {
-        PushEngage inst = requireInstance(callback);
+        PushEngage inst = requireInstance("triggerIAMEvent", callback);
         if (inst == null)
             return;
         // An empty event name can only be a caller bug: it matches no campaign, so
@@ -2680,7 +3221,7 @@ public class PushEngage {
                 callback.onSuccess(null);
             }
         } catch (Exception e) {
-            PELogger.error("Error triggering in-app message: " + e.getMessage(), e);
+            PELog.w(PESubsystem.IAM, "Error triggering in-app message", e);
             if (callback != null) {
                 callback.onFailure(400, e.getMessage());
             }

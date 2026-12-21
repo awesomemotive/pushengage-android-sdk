@@ -1,7 +1,7 @@
 package com.pushengage.pushengage.helper;
 
 public class PEConstants {
-    public static final String SDK_VERSION = "1.1.0";
+    public static final String SDK_VERSION = "1.2.0";
 
     public static final String PROD = "PRODUCTION";
     public static final String STG = "STAGING";
@@ -35,6 +35,10 @@ public class PEConstants {
 
     public static final String DEFAULT_CHANNEL_ID = "Default Channel";
     public static final String DEFAULT_CHANNEL_NAME = "Default Channel";
+    // Headroom below the platform per-package channel cap (5000 on Android 12L+). The SDK
+    // refuses to create further server-chosen channels past this, so a hostile backend
+    // cannot drive the host package over the OS limit (audit finding: unbounded channels).
+    public static final int MAX_NOTIFICATION_CHANNELS = 4500;
 
     public static final String STG_BASE_CDN_URL = "https://staging-dexter.pushengage.com/p/v1/";
     public static final String STG_BASE_URL = "https://staging-dexter.pushengage.com/p/v1/";

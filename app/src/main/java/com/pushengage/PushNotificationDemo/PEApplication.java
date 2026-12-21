@@ -5,6 +5,7 @@ import android.text.TextUtils;
 
 import com.pushengage.pushengage.PushEngage;
 import com.pushengage.pushengage.helper.PEPrefs;
+import com.pushengage.pushengage.logging.PELogLevel;
 
 /**
  * Application entry-point for the PushEngage demo app.
@@ -52,9 +53,13 @@ public class PEApplication extends Application {
         // Replace `appId` with your PushEngage site ID (e.g. a string
         // literal or BuildConfig.PUSHENGAGE_SITE_ID).
         // ===============================================================
-        // Enable verbose SDK logging BEFORE build() so init-time logs (including
-        // the IAM sync) are visible.
-        PushEngage.enableLogging(true);
+        // Set the log level BEFORE build() so init-time logs (including the IAM
+        // sync) are visible. Debuggable builds already default to DEBUG; VERBOSE
+        // adds HTTP headers and (redacted) bodies, the in-app message database
+        // summary and WebView remote debugging, which this demo uses for QA.
+        // A real app normally sets nothing here (or PELogLevel.NONE to silence
+        // the SDK entirely). Replaces the deprecated enableLogging(true).
+        PushEngage.setLogLevel(PELogLevel.VERBOSE);
 
         new PushEngage.Builder()
                 .addContext(getApplicationContext())

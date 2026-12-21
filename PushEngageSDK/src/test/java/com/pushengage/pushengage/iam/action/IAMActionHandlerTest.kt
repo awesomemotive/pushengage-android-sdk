@@ -62,6 +62,11 @@ class IAMActionHandlerTest {
             "Intent should carry FLAG_ACTIVITY_NEW_TASK",
             started.flags and Intent.FLAG_ACTIVITY_NEW_TASK != 0
         )
+        // A3: campaign-authored link-outs must be browsable-only.
+        assertTrue(
+            "Intent should carry CATEGORY_BROWSABLE",
+            started.categories?.contains(Intent.CATEGORY_BROWSABLE) == true
+        )
     }
 
     @Test
@@ -73,11 +78,42 @@ class IAMActionHandlerTest {
     }
 
     @Test
-    fun `open_url scheme check is case-insensitive`() {
-        installBrowserFor("HTTPS://pushengage.com")
+    fun `open_url scheme check is case-insensitive and the intent carries a lower-case scheme`() {
+        // QA #63: Android matches intent-filter schemes case-sensitively, so the VIEW
+        // intent must carry "https", not the "HTTPS" the campaign was authored with.
+        assertTrue(handler.handleAction(urlAction("HTTPS://www.pushengage.com/"), "btn-1"))
+        assertEquals(Uri.parse("https://www.pushengage.com/"), shadowOf(activity).nextStartedActivity.data)
 
-        assertTrue(handler.handleAction(urlAction("HTTPS://pushengage.com"), "btn-1"))
-        assertEquals(Uri.parse("HTTPS://pushengage.com"), shadowOf(activity).nextStartedActivity.data)
+        assertTrue(handler.handleAction(urlAction("Http://pushengage.com/Path?Q=1"), "btn-1"))
+        assertEquals(
+            "only the scheme is lower-cased; host, path and query stay as written",
+            Uri.parse("http://pushengage.com/Path?Q=1"),
+            shadowOf(activity).nextStartedActivity.data
+        )
+    }
+
+    @Test
+    fun `open_url with an upper-case scheme reaches a browser that registers lower-case https`() {
+        // QA #63: the real failure. A browser declares <data android:scheme="https"/>, and with
+        // activity checking on, "HTTPS://..." matched nothing and threw ActivityNotFoundException.
+        val app = ApplicationProvider.getApplicationContext<android.app.Application>()
+        val browser = android.content.ComponentName("com.example.browser", "com.example.browser.BrowserActivity")
+        shadowOf(app.packageManager).apply {
+            addActivityIfNotPresent(browser)
+            addIntentFilterForActivity(browser, android.content.IntentFilter(Intent.ACTION_VIEW).apply {
+                addCategory(Intent.CATEGORY_DEFAULT)
+                addCategory(Intent.CATEGORY_BROWSABLE)
+                addDataScheme("https")
+            })
+        }
+        shadowOf(app).checkActivities(true)
+
+        val handled = handler.handleAction(urlAction("HTTPS://www.pushengage.com/"), "btn-1")
+
+        assertTrue("the browser must open the link", handled)
+        val started = shadowOf(activity).nextStartedActivity
+        assertNotNull(started)
+        assertEquals("https", started.data?.scheme)
     }
 
     @Test

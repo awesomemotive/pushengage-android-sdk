@@ -6,18 +6,21 @@ import android.content.pm.PackageManager;
 import android.content.res.Resources;
 import android.os.Build;
 import android.text.TextUtils;
-import android.util.Log;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonObject;
 import com.pushengage.pushengage.PushEngage;
 import com.pushengage.pushengage.R;
+import com.pushengage.pushengage.helper.PEBaseUrl;
 import com.pushengage.pushengage.helper.PEConstants;
-import com.pushengage.pushengage.helper.PELogger;
 import com.pushengage.pushengage.helper.PEPlatform;
 import com.pushengage.pushengage.helper.PEPrefs;
+import com.pushengage.pushengage.helper.PESyncResponse;
 import com.pushengage.pushengage.helper.PEUtilities;
+import com.pushengage.pushengage.logging.PEHttpLogger;
+import com.pushengage.pushengage.logging.PELog;
+import com.pushengage.pushengage.logging.PESubsystem;
 import com.pushengage.pushengage.model.request.AddDynamicSegmentRequest;
 import com.pushengage.pushengage.model.request.AddProfileIdRequest;
 import com.pushengage.pushengage.model.request.AddSegmentRequest;
@@ -82,6 +85,15 @@ public class RestClient {
         return getRetrofitClient(context, null, PEConstants.BASE).create(RTApiInterface.class);
     }
 
+    /**
+     * The BASE-host client without the 404 re-registration: for requests whose 404 means the
+     * subscriber is already gone and must not register this device again (marking the
+     * previous App ID's subscriber unsubscribed after an App ID change).
+     */
+    public static RTApiInterface getBackendClientWithoutReRegistration(Context context) {
+        return getRetrofitClient(context, null, PEConstants.BASE, false).create(RTApiInterface.class);
+    }
+
     public static RTApiInterface getBackendCdnClient(Context context) {
         return getRetrofitClient(context, null, PEConstants.BASE_CDN).create(RTApiInterface.class);
     }
@@ -99,6 +111,18 @@ public class RestClient {
     }
 
     static Retrofit getRetrofitClient(Context context, Map<String, String> headers, String urlType) {
+        return getRetrofitClient(context, headers, urlType, true);
+    }
+
+    /**
+     * @param reRegisterOn404 whether a BASE-host 404 may trigger the one-shot subscriber
+     *     re-registration below. The re-registration request itself is sent through a client
+     *     built with {@code false}: otherwise a 404 on subscriber/add re-entered this
+     *     interceptor, which re-registered again, recursing until the OkHttp thread's stack
+     *     overflowed and the host process died.
+     */
+    static Retrofit getRetrofitClient(Context context, Map<String, String> headers, String urlType,
+            final boolean reRegisterOn404) {
         // Capture context + prefs as finals so the interceptor closes over its own
         // values rather than reading mutable class state on a background dispatcher
         // thread. Each call factory now gets a stable view of the prefs/context it
@@ -110,12 +134,12 @@ public class RestClient {
         final PEPrefs prefs = new PEPrefs(appContext);
         String baseUrl = getBaseUrl(prefs, urlType);
 
-        HttpLoggingInterceptor interceptor = new HttpLoggingInterceptor();
-        if(PELogger.isLoggingEnabled()) {
-            interceptor.setLevel(HttpLoggingInterceptor.Level.BODY);
-        } else {
-            interceptor.setLevel(HttpLoggingInterceptor.Level.NONE);
-        }
+        // HTTP lines go through PELog, so they are redacted (FCM token, subscriber hash)
+        // and reach the host's log handler. The interceptor level follows the SDK level:
+        // one line per request and response at DEBUG, headers and bodies only at VERBOSE,
+        // nothing above. It is read once, here;
+        // that is enough because every request builds its own client through this method.
+        HttpLoggingInterceptor interceptor = PEHttpLogger.newInterceptor();
 
         OkHttpClient.Builder okClientBuilder = new OkHttpClient().newBuilder();
         // Logging runs as a network interceptor so it captures the final outbound
@@ -150,7 +174,10 @@ public class RestClient {
                 okhttp3.Response response = chain.proceed(request);
                 if (!urlType.equals(PEConstants.ANALYTICS)) {
                     try {
-                        if (response.code() == 404 && urlType.equalsIgnoreCase(PEConstants.BASE)) {
+                        if (response.code() == 404 && urlType.equalsIgnoreCase(PEConstants.BASE)
+                                && reRegisterOn404
+                                && !isSubscriberAddRequest(request)
+                                && !prefs.isManuallyUnsubscribed()) {
 //                            Log.d(TAG, " 404 response Called");
 
                             try {
@@ -185,81 +212,52 @@ public class RestClient {
     }
 
     private static String getBaseUrl(PEPrefs prefs, String urlType) {
-        String baseUrl = "";
+        boolean stg = PEConstants.STG.equals(prefs.getEnvironment());
         switch (urlType) {
             case PEConstants.BASE_CDN:
-                if (!TextUtils.isEmpty(prefs.getBackendCdnUrl())) {
-                    baseUrl = prefs.getBackendCdnUrl();
-                } else {
-                    switch (prefs.getEnvironment()) {
-                        case PEConstants.PROD:
-                            baseUrl = PEConstants.PROD_BASE_CDN_URL;
-                            break;
-                        case PEConstants.STG:
-                            baseUrl = PEConstants.STG_BASE_CDN_URL;
-                            break;
-                    }
-                }
-                break;
+                return safeBaseUrl(prefs.getBackendCdnUrl(),
+                        stg ? PEConstants.STG_BASE_CDN_URL : PEConstants.PROD_BASE_CDN_URL);
             case PEConstants.BASE:
-                if (!TextUtils.isEmpty(prefs.getBackendUrl())) {
-                    baseUrl = prefs.getBackendUrl();
-                } else {
-                    switch (prefs.getEnvironment()) {
-                        case PEConstants.PROD:
-                            baseUrl = PEConstants.PROD_BASE_URL;
-                            break;
-                        case PEConstants.STG:
-                            baseUrl = PEConstants.STG_BASE_URL;
-                            break;
-                    }
-                }
-                break;
+                return safeBaseUrl(prefs.getBackendUrl(),
+                        stg ? PEConstants.STG_BASE_URL : PEConstants.PROD_BASE_URL);
             case PEConstants.TRIGGER:
-                if (!TextUtils.isEmpty(prefs.getTriggerUrl())) {
-                    baseUrl = prefs.getTriggerUrl();
-                } else {
-                    switch (prefs.getEnvironment()) {
-                        case PEConstants.PROD:
-                            baseUrl = PEConstants.PROD_TRIGGER_URL;
-                            break;
-                        case PEConstants.STG:
-                            baseUrl = PEConstants.STG_TRIGGER_URL;
-                            break;
-                    }
-                }
-                break;
+                return safeBaseUrl(prefs.getTriggerUrl(),
+                        stg ? PEConstants.STG_TRIGGER_URL : PEConstants.PROD_TRIGGER_URL);
             case PEConstants.LOG:
-                if (!TextUtils.isEmpty(prefs.getLoggerUrl())) {
-                    baseUrl = prefs.getLoggerUrl();
-                } else {
-                    switch (prefs.getEnvironment()) {
-                        case PEConstants.PROD:
-                            baseUrl = PEConstants.PROD_LOG_URL;
-                            break;
-                        case PEConstants.STG:
-                            baseUrl = PEConstants.STG_LOG_URL;
-                            break;
-                    }
-                }
-                break;
+                return safeBaseUrl(prefs.getLoggerUrl(),
+                        stg ? PEConstants.STG_LOG_URL : PEConstants.PROD_LOG_URL);
             case PEConstants.ANALYTICS:
-                if (!TextUtils.isEmpty(prefs.getAnalyticsUrl())) {
-                    baseUrl = prefs.getAnalyticsUrl();
-                } else {
-                    switch (prefs.getEnvironment()) {
-                        case PEConstants.PROD:
-                            baseUrl = PEConstants.PROD_ANALYTICS_URL;
-                            break;
-                        case PEConstants.STG:
-                            baseUrl = PEConstants.STG_ANALYTICS_URL;
-                            break;
-                    }
-                }
-                break;
+                return safeBaseUrl(prefs.getAnalyticsUrl(),
+                        stg ? PEConstants.STG_ANALYTICS_URL : PEConstants.PROD_ANALYTICS_URL);
         }
+        return "";
+    }
 
-        return baseUrl;
+    /**
+     * Returns a usable base URL. A server-supplied value is always used when Retrofit can use
+     * it, with a missing trailing slash added to its path (see PEBaseUrl); only a value
+     * Retrofit cannot use at all falls back to the built-in environment default.
+     *
+     * The server sets these via the sync response (api.*). A malformed value — a scheme
+     * Retrofit rejects such as ftp, or a path without its trailing slash — otherwise made
+     * Retrofit.Builder.baseUrl throw when any later client was built, on background and
+     * main-thread callbacks alike, crashing the host app. Worse, the value that drives the
+     * repairing sync (BASE_CDN) is itself persisted, so a bad value could not heal. Reading
+     * through this validator means even an already-poisoned install recovers on the next call.
+     *
+     * Both http and https are accepted here so loopback and staging hosts keep working;
+     * rejecting cleartext is tracked separately as a hardening item.
+     */
+    private static String safeBaseUrl(String persisted, String fallback) {
+        if (TextUtils.isEmpty(persisted)) {
+            return fallback;
+        }
+        String usable = PEBaseUrl.usableOrNull(persisted);
+        if (usable == null) {
+            PELog.w(PESubsystem.NETWORK, "Ignoring invalid server-supplied base URL; using the default host.");
+            return fallback;
+        }
+        return usable;
     }
 
     private static void addHeaderIfValuePresent(Request.Builder requestBuilder, String key, String value) {
@@ -313,6 +311,13 @@ public class RestClient {
         return ua.toString();
     }
 
+    /** A 404 on subscriber/add itself must never start another re-registration. */
+    private static boolean isSubscriberAddRequest(Request request) {
+        List<String> segments = request.url().pathSegments();
+        int n = segments.size();
+        return n >= 2 && "subscriber".equals(segments.get(n - 2)) && "add".equals(segments.get(n - 1));
+    }
+
     private static Request callAddSubscriberAPI(Context context, PEPrefs prefs, Request request, String oldHash) {
         String timeZone = PEUtilities.getTimeZone();
         String language = Locale.getDefault().getLanguage();
@@ -339,16 +344,22 @@ public class RestClient {
 
 
         try {
-            Call<AddSubscriberResponse> addSubscriberResponseCall = RestClient.getBackendClient(context).addSubscriber(addSubscriberRequest, PushEngage.getSdkVersion(), String.valueOf(prefs.getEu()), String.valueOf(prefs.isGeoFetch()));
+            // Sent through a client that cannot re-register on its own 404 (see getRetrofitClient).
+            Call<AddSubscriberResponse> addSubscriberResponseCall = getRetrofitClient(context, null, PEConstants.BASE, false)
+                    .create(RTApiInterface.class)
+                    .addSubscriber(addSubscriberRequest, PushEngage.getSdkVersion(), String.valueOf(prefs.getEu()), String.valueOf(prefs.isGeoFetch()));
             retrofit2.Response<AddSubscriberResponse> response = addSubscriberResponseCall.execute();
-            AddSubscriberResponse apiResponse = response.body();
-            if(apiResponse != null) {
-                // The server issued a fresh subscriber row with empty predefined
-                // fields. Wipe the local cache so identify(...) doesn't short-
-                // circuit against the previous subscriber's stale values.
-                prefs.clearSubscriberFields();
-                prefs.setHash(apiResponse.getData().getSubscriberHash());
+            String newHash = response.isSuccessful() ? PESyncResponse.usableHash(response.body()) : null;
+            if (newHash == null) {
+                // Re-registration failed: hand the caller the original 404 rather than
+                // replaying the request against a subscriber row that doesn't exist.
+                return null;
             }
+            // The server issued a fresh subscriber row with empty predefined
+            // fields. Wipe the local cache so identify(...) doesn't short-
+            // circuit against the previous subscriber's stale values.
+            prefs.clearSubscriberFields();
+            prefs.setHash(newHash);
 
             RequestBody requestBody = request.body();
             HttpUrl.Builder urlBuilder = request.url().newBuilder();
@@ -356,14 +367,10 @@ public class RestClient {
 
             for (int i = 0; i < segments.size(); i++) {
                 if (oldHash.equalsIgnoreCase(segments.get(i))) {
-                    if (apiResponse != null) {
-                        urlBuilder.setPathSegment(i, apiResponse.getData().getSubscriberHash());
-                    }
+                    urlBuilder.setPathSegment(i, newHash);
                 }
             }
-            if (apiResponse != null) {
-                requestBody = processApplicationJsonRequestBody(requestBody, apiResponse.getData().getSubscriberHash());
-            }
+            requestBody = processApplicationJsonRequestBody(requestBody, newHash);
 
             if (requestBody != null) {
                 Request.Builder requestBuilder = request.newBuilder();
@@ -380,7 +387,8 @@ public class RestClient {
 
             return request;
         } catch (Exception ex) {
-            ex.printStackTrace();
+            // PELog, not printStackTrace: a raw stack trace bypasses the level and the redactor.
+            PELog.w(PESubsystem.NETWORK, "RestClient: could not rebuild request", ex);
         }
         return null;
     }

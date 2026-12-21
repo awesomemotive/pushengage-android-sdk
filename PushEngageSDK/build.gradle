@@ -14,6 +14,21 @@ tasks.withType(Test).configureEach {
         includeNoLocationClasses = true
         excludes = ['jdk.internal.*']
     }
+    // PEErrorDocsTest regenerates docs/android-error-codes.md when run with
+    // -DupdateErrorDocs=true; Gradle does not forward -D to the test JVM by itself.
+    systemProperty "updateErrorDocs", System.getProperty("updateErrorDocs", "false")
+    // Absolute path, so the test does not depend on the test JVM's working directory.
+    systemProperty "errorDocsFile", rootProject.file("docs/android-error-codes.md").absolutePath
+    // The golden file is read by the test, so a hand edit must re-run it rather than
+    // leave the task UP-TO-DATE. inputs.files, not inputs.file: a missing file (before
+    // the first generation) must not fail task validation, and .optional() does not allow that.
+    inputs.files(rootProject.file("docs/android-error-codes.md")).withPropertyName("errorDocs")
+    // ConsumerRulesTest reads the shipped keep rules; an edit to them must re-run it.
+    systemProperty "consumerRulesFile", file("consumer-rules.pro").absolutePath
+    inputs.file(file("consumer-rules.pro")).withPropertyName("consumerRules")
+    // ...and so does the resource keep file shipped next to them.
+    systemProperty "firebaseKeepFile", file("src/main/res/raw/pushengage_firebase_keep.xml").absolutePath
+    inputs.file(file("src/main/res/raw/pushengage_firebase_keep.xml")).withPropertyName("firebaseKeep")
 }
 
 android {
@@ -23,8 +38,8 @@ android {
     defaultConfig {
         minSdkVersion 16
         targetSdkVersion 34
-        versionCode 9
-        versionName "1.1.0"
+        versionCode 10
+        versionName "1.2.0"
         multiDexEnabled true
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
@@ -73,6 +88,9 @@ dependencies {
     implementation 'com.google.firebase:firebase-installations'
     implementation 'com.squareup.retrofit2:retrofit:2.9.0'
     implementation 'com.squareup.retrofit2:converter-gson:2.9.0'
+    // Pinned explicitly: converter-gson 2.9.0 pulls Gson 2.8.5, which predates the
+    // 2.8.9 fix for CVE-2022-25647 (deserialization DoS). A host app's newer Gson still wins.
+    implementation 'com.google.code.gson:gson:2.10.1'
     implementation 'com.squareup.okhttp3:logging-interceptor:4.8.0'
     implementation 'com.squareup.okhttp3:okhttp:4.8.0'
     implementation "androidx.work:work-runtime:2.7.0"
@@ -99,6 +117,9 @@ dependencies {
     testImplementation "com.google.code.gson:gson:2.10.1"
     testImplementation "com.squareup.okhttp3:mockwebserver:4.8.0"
     testImplementation "org.jetbrains.kotlin:kotlin-reflect:$kotlinVersion"
+    // WorkManagerTestInitHelper: Robolectric does not run androidx.startup, so WorkManager is
+    // otherwise uninitialized in tests (same version as work-runtime).
+    testImplementation "androidx.work:work-testing:2.7.0"
 }
 
 tasks.register('jacocoTestReport', JacocoReport) {

@@ -1,12 +1,14 @@
 package com.pushengage.pushengage.iam.network
 
 import android.content.Context
+import com.pushengage.pushengage.helper.PEBaseUrl
 import com.pushengage.pushengage.helper.PEConstants
-import com.pushengage.pushengage.helper.PELogger
 import com.pushengage.pushengage.helper.PEPrefs
 import com.pushengage.pushengage.iam.model.IAMAnalyticsEvent
 import com.pushengage.pushengage.iam.model.IAMAnalyticsPayload
 import com.pushengage.pushengage.iam.model.IAMDisplayRecord
+import com.pushengage.pushengage.logging.PELog
+import com.pushengage.pushengage.logging.PESubsystem
 
 /**
  * Real IAM backend implementation. Network calls block on the
@@ -54,10 +56,10 @@ internal class IAMNetworkServiceImpl(context: Context) : IAMNetworkService {
 
             // Gate on status.
             if (!PEConstants.ACTIVE.equals(metadata.iamStatus, ignoreCase = true)) {
-                PELogger.debug(
+                PELog.d(PESubsystem.IAM) {
                     "IAM status is '${metadata.iamStatus}' — not active; stored campaigns " +
                         "are kept and simply will not display"
-                )
+                }
                 callback.onSuccess(IAMCampaignSyncResult.inactive())
                 return
             }
@@ -69,7 +71,7 @@ internal class IAMNetworkServiceImpl(context: Context) : IAMNetworkService {
                 return
             }
             if (version == storedVersion) {
-                PELogger.debug("IAM version unchanged ($version) — no campaign fetch needed")
+                PELog.d(PESubsystem.IAM) { "IAM version unchanged ($version) — no campaign fetch needed" }
                 callback.onSuccess(IAMCampaignSyncResult.unchanged())
                 return
             }
@@ -78,8 +80,8 @@ internal class IAMNetworkServiceImpl(context: Context) : IAMNetworkService {
             // backend_cdn, analytics from iam_analytics), falling back to the IAM
             // base host when a field is missing. The envelope's `data` is the
             // campaign array directly.
-            val campaignsHost = metadata.api?.backendCdn?.takeIf { it.isNotEmpty() } ?: host
-            val analyticsHost = metadata.api?.iamAnalytics?.takeIf { it.isNotEmpty() } ?: host
+            val campaignsHost = PEBaseUrl.usableOrNull(metadata.api?.backendCdn) ?: host
+            val analyticsHost = PEBaseUrl.usableOrNull(metadata.api?.iamAnalytics) ?: host
 
             val campaignsResponse = IAMRestClient.api(campaignsHost).getCampaigns(version, siteKey).execute()
             if (!campaignsResponse.isSuccessful) {
@@ -101,7 +103,7 @@ internal class IAMNetworkServiceImpl(context: Context) : IAMNetworkService {
                 )
                 return
             }
-            PELogger.debug("Fetched ${campaigns.size} campaigns for version $version from $campaignsHost")
+            PELog.d(PESubsystem.IAM) { "Fetched ${campaigns.size} campaigns for version $version from $campaignsHost" }
             callback.onSuccess(
                 IAMCampaignSyncResult(
                     status = IAMCampaignSyncResult.Status.ACTIVE,
@@ -111,16 +113,23 @@ internal class IAMNetworkServiceImpl(context: Context) : IAMNetworkService {
                     analyticsHost = analyticsHost
                 )
             )
-        } catch (e: Exception) {
-            PELogger.error("IAM syncCampaigns failed: ${e.message}", e)
-            callback.onError(e)
+        } catch (e: Throwable) {
+            // Catch Throwable, not just Exception: the campaign body is deserialized by Gson
+            // inside execute() above, and a deeply nested campaign (e.g. an audience of many
+            // thousands of nested arrays) overflows the recursive reader with a
+            // StackOverflowError — an Error, not an Exception. This runs on a background
+            // executor, so an uncaught Error there kills the host process. Contain it and
+            // report a normal failure (the version pointer is not advanced, so a corrected
+            // response is fetched next sync).
+            PELog.d(PESubsystem.IAM, e) { "IAM syncCampaigns failed; the version is not advanced, so the next sync fetches again" }
+            callback.onError(e as? Exception ?: RuntimeException(e.message, e))
         }
     }
 
     override fun reportAnalytics(records: List<IAMDisplayRecord>, callback: IAMNetworkCallback<IAMReportOutcome>) {
         // Prefer the metadata-advertised analytics host; fall back to the dexter
         // host, which is where analytics live when metadata doesn't split hosts.
-        val host = prefs.iamAnalyticsUrl?.takeIf { it.isNotEmpty() } ?: metadataBaseUrl()
+        val host = PEBaseUrl.usableOrNull(prefs.iamAnalyticsUrl) ?: metadataBaseUrl()
         val siteKey = prefs.siteKey
         if (siteKey.isNullOrEmpty()) {
             callback.onError(Exception("IAM site_key not available yet"))
@@ -151,14 +160,14 @@ internal class IAMNetworkServiceImpl(context: Context) : IAMNetworkService {
                 if (isPermanentRejection(e)) {
                     // Accounted for, not delivered: retrying keeps this row at the head
                     // of every pass and blocks everything queued behind it.
-                    PELogger.error(
+                    PELog.d(PESubsystem.IAM, e) {
                         "IAM reportAnalytics: record ${record.id} permanently rejected " +
-                            "(${e.message}) — dropping it rather than blocking the queue", e
-                    )
+                            "— dropping it rather than blocking the queue"
+                    }
                     delivered.add(record.id)
                     continue
                 }
-                PELogger.error("IAM reportAnalytics: record ${record.id} failed — ${e.message}", e)
+                PELog.d(PESubsystem.IAM, e) { "IAM reportAnalytics: record ${record.id} failed; retried on the next pass" }
                 failed = true
                 break
             }
@@ -183,7 +192,7 @@ internal class IAMNetworkServiceImpl(context: Context) : IAMNetworkService {
             callback.onSuccess(IAMReportOutcome(localOnlyIds, allSynced = true))
             return
         }
-        val host = prefs.iamAnalyticsUrl?.takeIf { it.isNotEmpty() } ?: metadataBaseUrl()
+        val host = PEBaseUrl.usableOrNull(prefs.iamAnalyticsUrl) ?: metadataBaseUrl()
         val siteKey = prefs.siteKey
         if (siteKey.isNullOrEmpty()) {
             callback.onError(Exception("IAM site_key not available yet"))
@@ -216,14 +225,14 @@ internal class IAMNetworkServiceImpl(context: Context) : IAMNetworkService {
                 delivered.add(event.id)
             } catch (e: Exception) {
                 if (isPermanentRejection(e)) {
-                    PELogger.error(
+                    PELog.d(PESubsystem.IAM, e) {
                         "IAM reportAnalyticsEvents: click ${event.id} permanently rejected " +
-                            "(${e.message}) — dropping it rather than blocking the queue", e
-                    )
+                            "— dropping it rather than blocking the queue"
+                    }
                     delivered.add(event.id)
                     continue
                 }
-                PELogger.error("IAM reportAnalyticsEvents: click ${event.id} failed — ${e.message}", e)
+                PELog.d(PESubsystem.IAM, e) { "IAM reportAnalyticsEvents: click ${event.id} failed; retried on the next pass" }
                 failed = true
                 break
             }
@@ -253,13 +262,12 @@ internal class IAMNetworkServiceImpl(context: Context) : IAMNetworkService {
 
 
     /**
-     * IAM base host: the host persisted from a prior sync if present, else the
-     * dedicated per-environment IAM constant. IAM has its own host (not the
+     * IAM base host: the host persisted from a prior sync if Retrofit can use it, else
+     * the dedicated per-environment IAM constant. IAM has its own host (not the
      * notification CDN). Mirrors RestClient's prefs-then-env pattern.
      */
     private fun metadataBaseUrl(): String {
-        val override = prefs.iamBaseUrl
-        if (!override.isNullOrEmpty()) return override
+        PEBaseUrl.usableOrNull(prefs.iamBaseUrl)?.let { return it }
         return if (PEConstants.PROD.equals(prefs.environment, ignoreCase = true)) {
             PEConstants.PROD_IAM_URL
         } else {

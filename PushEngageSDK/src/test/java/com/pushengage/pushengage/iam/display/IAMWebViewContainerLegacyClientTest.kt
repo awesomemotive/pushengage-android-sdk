@@ -31,13 +31,34 @@ class IAMWebViewContainerLegacyClientTest {
         container = IAMWebViewContainer(activity)
     }
 
+    // Give the WebView real on-screen bounds so the gesture gate (which records a lift only
+    // inside the WebView) can be exercised; Robolectric's WebView ignores layout().
+    private fun layMessageOut() {
+        val root = activity.findViewById<android.view.ViewGroup>(android.R.id.content)
+        if (container.parent == null) root.addView(container)
+        val wv = container.getWebView() as android.view.View
+        for (name in listOf("mLeft", "mTop", "mRight", "mBottom")) {
+            val f = android.view.View::class.java.getDeclaredField(name); f.isAccessible = true
+            f.setInt(wv, if (name == "mRight" || name == "mBottom") 1000 else 0)
+        }
+    }
+
     private fun touchMessage() {
-        val down = android.view.MotionEvent.obtain(0L, 0L, android.view.MotionEvent.ACTION_DOWN, 10f, 10f, 0)
-        val up = android.view.MotionEvent.obtain(0L, 10L, android.view.MotionEvent.ACTION_UP, 10f, 10f, 0)
+        layMessageOut()
+        val down = android.view.MotionEvent.obtain(0L, 0L, android.view.MotionEvent.ACTION_DOWN, 500f, 500f, 0)
+        val up = android.view.MotionEvent.obtain(0L, 10L, android.view.MotionEvent.ACTION_UP, 500f, 500f, 0)
         container.dispatchTouchEvent(down)
         container.dispatchTouchEvent(up)
         down.recycle()
         up.recycle()
+    }
+
+    private fun accessibilityClickMessage() {
+        val wv = container.getWebView() as android.view.View
+        val event = android.view.accessibility.AccessibilityEvent.obtain(
+            android.view.accessibility.AccessibilityEvent.TYPE_VIEW_CLICKED
+        )
+        container.onRequestSendAccessibilityEvent(wv, event)
     }
 
     @Test
@@ -65,19 +86,38 @@ class IAMWebViewContainerLegacyClientTest {
     }
 
     @Test
-    fun `below API 24 a link opens with no touch when touch exploration is on`() {
-        // This client has no hasGesture() to fall back on, so a TalkBack activation
-        // produced neither signal and the link was dropped outright — the API levels
-        // where the accessibility drop-out was certain rather than merely likely.
+    fun `below API 24 a TalkBack activation opens the link`() {
+        // This client has no hasGesture() to fall back on. A TalkBack activation surfaces as
+        // a TYPE_VIEW_CLICKED accessibility event, which arms the short gesture window, so the
+        // link opens — the signal that replaces the old permanent touch-exploration bypass.
+        val am = activity.getSystemService(android.content.Context.ACCESSIBILITY_SERVICE)
+            as android.view.accessibility.AccessibilityManager
+        shadowOf(am).setTouchExplorationEnabled(true)
+        layMessageOut()
+        val webView = container.getWebView() as android.webkit.WebView
+
+        accessibilityClickMessage()
+        shadowOf(webView).webViewClient.shouldOverrideUrlLoading(webView, "https://example.com/a11y")
+
+        assertNotNull(
+            "a screen-reader activation must open the browser below API 24",
+            shadowOf(activity).nextStartedActivity
+        )
+    }
+
+    @Test
+    fun `below API 24 TalkBack on but no activation is dropped`() {
+        // The permanent touch-exploration bypass is gone: TalkBack enabled alone must not let
+        // a script-initiated navigation through.
         val am = activity.getSystemService(android.content.Context.ACCESSIBILITY_SERVICE)
             as android.view.accessibility.AccessibilityManager
         shadowOf(am).setTouchExplorationEnabled(true)
         val webView = container.getWebView() as android.webkit.WebView
 
-        shadowOf(webView).webViewClient.shouldOverrideUrlLoading(webView, "https://example.com/a11y")
+        shadowOf(webView).webViewClient.shouldOverrideUrlLoading(webView, "https://evil.example.com/")
 
-        assertNotNull(
-            "a screen-reader activation must open the browser below API 24",
+        assertNull(
+            "TalkBack enabled alone must not authorize a link-out below API 24",
             shadowOf(activity).nextStartedActivity
         )
     }

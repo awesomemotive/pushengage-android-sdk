@@ -203,9 +203,81 @@ class IAMDisplayManagerImplTest {
         looper.idle()
         assertEquals("msg-a", displayManager.displayingMessageId)
 
-        // Past the 2s duration plus the exit animation.
-        looper.idleFor(Duration.ofSeconds(3))
+        // Past the reveal (at most 0.8s), the 2s duration and the exit animation.
+        looper.idleFor(Duration.ofSeconds(4))
         assertNull("message should have auto-dismissed", displayManager.displayingMessageId)
+    }
+
+    // The display duration is how long the message is on screen, so it counts from the
+    // moment the message appears. The card stays hidden while its content loads (up to
+    // 0.8s, the reveal fallback) and only then animates in; a timer started at load
+    // took that time off what the user saw. Matches iOS 1.2.0.
+
+    @Test
+    fun `display duration counts from when the message appears, not from when it starts loading`() {
+        val looper = shadowOf(Looper.getMainLooper())
+
+        assertTrue(displayManager.displayMessage(message("msg-a", 2), activity))
+        looper.idle()
+
+        // 2.5s after loading started: a timer started at load would have fired at 2s
+        // and closed the message by 2.3s. Counted from the reveal it still has time left.
+        looper.idleFor(Duration.ofMillis(2_500))
+        assertEquals("msg-a", displayManager.displayingMessageId)
+
+        // Reveal (0.8s) + 2s + exit animation (0.3s) = 3.1s.
+        looper.idleFor(Duration.ofMillis(1_000))
+        assertNull("message should have auto-dismissed", displayManager.displayingMessageId)
+    }
+
+    @Test
+    fun `a message closed before it appears leaves no timer for the next message`() {
+        val looper = shadowOf(Looper.getMainLooper())
+
+        assertTrue(displayManager.displayMessage(message("msg-a", 2), activity))
+        looper.idle()
+        displayManager.dismissCurrentMessage() // before A's reveal
+        looper.idleFor(Duration.ofMillis(500))
+        assertNull(displayManager.displayingMessageId)
+
+        assertTrue(displayManager.displayMessage(message("msg-b", 0), activity))
+        looper.idle()
+        looper.idleFor(Duration.ofSeconds(5))
+        assertEquals("A's reveal must not start a timer that closes B", "msg-b", displayManager.displayingMessageId)
+    }
+
+    @Test
+    fun `a rotation before the message appears still starts its timer`() {
+        val looper = shadowOf(Looper.getMainLooper())
+
+        assertTrue(displayManager.displayMessage(message("msg-a", 2), activity))
+        looper.idle()
+        val newActivity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        displayManager.handleConfigurationChange(newActivity, true) // before the reveal
+        looper.idle()
+        assertEquals("msg-a", displayManager.displayingMessageId)
+
+        looper.idleFor(Duration.ofSeconds(5))
+        assertNull("the message must still close itself", displayManager.displayingMessageId)
+    }
+
+    @Test
+    fun `a rotation after the message appears keeps the original deadline`() {
+        val looper = shadowOf(Looper.getMainLooper())
+
+        assertTrue(displayManager.displayMessage(message("msg-a", 2), activity))
+        looper.idle()
+        looper.idleFor(Duration.ofMillis(1_500)) // revealed at 0.8s, closes at 2.8s
+        assertEquals("msg-a", displayManager.displayingMessageId)
+
+        val newActivity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        displayManager.handleConfigurationChange(newActivity, true)
+        looper.idle()
+
+        // 3.2s in: past the original deadline and the exit animation. A timer restarted
+        // by the rotation would keep the message up until 3.5s + 0.3s.
+        looper.idleFor(Duration.ofMillis(1_700))
+        assertNull("the rotation must not restart the timer", displayManager.displayingMessageId)
     }
 
     // ------------------------------------------------------------ state guards
@@ -383,6 +455,165 @@ class IAMDisplayManagerImplTest {
         assertEquals("msg-a", displayManager.displayingMessageId)
     }
 
+    // ------------------------------------------- one action per display (QA #62)
+
+    private val buyActions = """{"buy":{"type":"custom","parameters":{"sku":"42"},"label":"Buy"}}"""
+
+    /** A manager whose click analytics are observable, plus a counter of custom-action callbacks. */
+    private fun managerWithObservedClicks(): Triple<IAMDisplayManagerImpl, com.pushengage.pushengage.iam.analytics.IAMAnalyticsManager, () -> Int> {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val analytics = Mockito.mock(com.pushengage.pushengage.iam.analytics.IAMAnalyticsManager::class.java)
+        val manager = IAMDisplayManagerImpl(context, IAMRepository.getInstance(context), analytics)
+        var calls = 0
+        manager.setCustomActionHandler(object :
+            com.pushengage.pushengage.iam.action.IAMCustomActionHandler {
+            override fun onCustomAction(actionId: String, parameters: Map<String, Any>) {
+                calls++
+            }
+        })
+        displayManager.shutdown()
+        displayManager = manager // torn down by tearDown()
+        return Triple(manager, analytics, { calls })
+    }
+
+    private fun verifyClicks(analytics: com.pushengage.pushengage.iam.analytics.IAMAnalyticsManager, messageId: String, times: Int) {
+        org.mockito.kotlin.verify(analytics, org.mockito.kotlin.times(times)).recordClick(
+            org.mockito.kotlin.eq(messageId), org.mockito.kotlin.eq("buy"),
+            org.mockito.kotlin.eq("Buy"), org.mockito.kotlin.eq("custom")
+        )
+    }
+
+    @Test
+    fun `a second tap during the close animation neither repeats the action nor counts a second click`() {
+        val looper = shadowOf(Looper.getMainLooper())
+        val (manager, analytics, customCalls) = managerWithObservedClicks()
+        assertTrue(manager.displayMessage(messageWithActions("msg-a", buyActions), activity))
+        looper.idle()
+
+        manager.handleAction("buy")
+        // QA's double tap came ~130 ms apart, inside the 300 ms exit animation. Robolectric
+        // ends the animator as soon as the looper runs at all, so the second tap is made
+        // before idling, while the first tap's exit animation is still in progress.
+        assertEquals("premise: still closing", "msg-a", manager.displayingMessageId)
+        manager.handleAction("buy")
+        looper.idleFor(Duration.ofMillis(500))
+
+        assertEquals("the custom action must run once", 1, customCalls())
+        verifyClicks(analytics, "msg-a", 1)
+        assertNull(manager.displayingMessageId)
+    }
+
+    @Test
+    fun `two bridge taps queued before the first is handled run the action once`() {
+        // The JS bridge posts each tap to the main thread, so a fast double tap can put
+        // both on the queue before the first one has started the dismissal.
+        val looper = shadowOf(Looper.getMainLooper())
+        val (manager, analytics, customCalls) = managerWithObservedClicks()
+        assertTrue(manager.displayMessage(messageWithActions("msg-a", buyActions), activity))
+        looper.idle()
+
+        val tapper = Thread {
+            manager.handleAction("buy")
+            manager.handleAction("buy")
+        }
+        tapper.start()
+        tapper.join(5_000)
+        looper.idleFor(Duration.ofMillis(500))
+
+        assertEquals(1, customCalls())
+        verifyClicks(analytics, "msg-a", 1)
+    }
+
+    @Test
+    fun `a double tap on an Open URL button opens the browser once`() {
+        val looper = shadowOf(Looper.getMainLooper())
+        val msg = messageWithActions(
+            "msg-a", """{"go":{"type":"open_url","parameters":{"url":"https://pushengage.com"},"label":"Go"}}"""
+        )
+        assertTrue(displayManager.displayMessage(msg, activity))
+        looper.idle()
+
+        displayManager.handleAction("go")
+        displayManager.handleAction("go")
+        looper.idleFor(Duration.ofMillis(500))
+
+        assertNotNull(shadowOf(activity).nextStartedActivity)
+        assertNull("the link must open only once", shadowOf(activity).nextStartedActivity)
+    }
+
+    @Test
+    fun `a button tap after the message started closing is ignored`() {
+        val looper = shadowOf(Looper.getMainLooper())
+        val (manager, analytics, customCalls) = managerWithObservedClicks()
+        assertTrue(manager.displayMessage(messageWithActions("msg-a", buyActions), activity))
+        looper.idle()
+
+        manager.dismissCurrentMessage() // close button / outside tap
+        manager.handleAction("buy")
+        looper.idleFor(Duration.ofMillis(500))
+
+        assertEquals(0, customCalls())
+        verifyClicks(analytics, "msg-a", 0)
+    }
+
+    @Test
+    fun `a tap queued for one message is not run against the next message`() {
+        val looper = shadowOf(Looper.getMainLooper())
+        val (manager, analytics, customCalls) = managerWithObservedClicks()
+        assertTrue(manager.displayMessage(messageWithActions("msg-a", buyActions), activity))
+        looper.idle()
+
+        // Bridge tap for msg-a is posted to the main thread...
+        val tapper = Thread { manager.handleAction("buy") }
+        tapper.start()
+        tapper.join(5_000)
+        // ...but msg-a ends and msg-b (with the same button id) is shown before it runs.
+        manager.shutdown()
+        assertTrue(manager.displayMessage(messageWithActions("msg-b", buyActions), activity))
+        looper.idle()
+
+        assertEquals("msg-a's tap must not fire msg-b's action", 0, customCalls())
+        verifyClicks(analytics, "msg-a", 0)
+        verifyClicks(analytics, "msg-b", 0)
+        assertEquals("msg-b stays up", "msg-b", manager.displayingMessageId)
+    }
+
+    @Test
+    fun `each new display accepts its own first tap`() {
+        val looper = shadowOf(Looper.getMainLooper())
+        val (manager, analytics, customCalls) = managerWithObservedClicks()
+        assertTrue(manager.displayMessage(messageWithActions("msg-a", buyActions), activity))
+        looper.idle()
+        manager.handleAction("buy")
+        looper.idleFor(Duration.ofMillis(500))
+        assertNull(manager.displayingMessageId)
+
+        assertTrue(manager.displayMessage(messageWithActions("msg-b", buyActions), activity))
+        looper.idle()
+        manager.handleAction("buy")
+        looper.idleFor(Duration.ofMillis(500))
+
+        assertEquals(2, customCalls())
+        verifyClicks(analytics, "msg-a", 1)
+        verifyClicks(analytics, "msg-b", 1)
+    }
+
+    @Test
+    fun `a tap on an unknown button does not use up the display's one action`() {
+        val looper = shadowOf(Looper.getMainLooper())
+        val (manager, analytics, customCalls) = managerWithObservedClicks()
+        assertTrue(manager.displayMessage(messageWithActions("msg-a", buyActions), activity))
+        looper.idle()
+
+        manager.handleAction("no-such-action")
+        looper.idle()
+        manager.handleAction("buy")
+        looper.idleFor(Duration.ofMillis(500))
+
+        assertEquals(1, customCalls())
+        verifyClicks(analytics, "msg-a", 1)
+    }
+
     // --------------------------------------------------------------- lifecycle
 
     @Test
@@ -451,6 +682,31 @@ class IAMDisplayManagerImplTest {
             "container must be attached to the NEW activity",
             (0 until content.childCount).any { content.getChildAt(it) is IAMWebViewContainer }
         )
+    }
+
+    @Test
+    fun `configuration change survives the WebView provider failing while the message is up`() {
+        // Audit H6: the first construction is guarded, but a config change rebuilds the WebView
+        // too. If the provider goes missing or is mid-update at that moment, the rebuild throws;
+        // unguarded it crashed the host from a lifecycle callback. The message must just end.
+        val looper = shadowOf(Looper.getMainLooper())
+        assertTrue(displayManager.displayMessage(message("msg-a", 0), activity))
+        looper.idle()
+        var completed = false
+        displayManager.setMessageCompletionListener { completed = true }
+        val newActivity = Robolectric.buildActivity(Activity::class.java).setup().get()
+
+        Mockito.mockConstruction(WebView::class.java) { _, _ ->
+            throw AndroidRuntimeException(
+                "android.webkit.WebViewFactory\$MissingWebViewPackageException: Failed to load WebView provider: No WebView installed"
+            )
+        }.use {
+            displayManager.handleConfigurationChange(newActivity, true) // must not throw
+        }
+        looper.idle()
+
+        assertNull("the message is ended, not left half-built", displayManager.displayingMessageId)
+        assertTrue("the queue is told the message is complete so it can move on", completed)
     }
 
     @Test

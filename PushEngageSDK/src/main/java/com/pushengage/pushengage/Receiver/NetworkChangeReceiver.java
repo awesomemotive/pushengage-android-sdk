@@ -11,7 +11,6 @@ import android.net.NetworkInfo;
 import android.os.Build;
 import android.os.Process;
 import android.text.TextUtils;
-import android.util.Log;
 
 import androidx.annotation.NonNull;
 import androidx.lifecycle.Lifecycle;
@@ -24,9 +23,10 @@ import com.pushengage.pushengage.Database.PERoomDatabase;
 import com.pushengage.pushengage.PushEngage;
 import com.pushengage.pushengage.RestClient.RestClient;
 import com.pushengage.pushengage.helper.PEConstants;
-import com.pushengage.pushengage.helper.PELogger;
 import com.pushengage.pushengage.helper.PEPrefs;
 import com.pushengage.pushengage.helper.PEUtilities;
+import com.pushengage.pushengage.logging.PELog;
+import com.pushengage.pushengage.logging.PESubsystem;
 import com.pushengage.pushengage.model.request.ErrorLogRequest;
 import com.pushengage.pushengage.model.response.NetworkResponse;
 
@@ -47,12 +47,15 @@ public class NetworkChangeReceiver extends BroadcastReceiver implements Lifecycl
     @Override
     public void onReceive(Context context, Intent intent) {
         try {
+            // Registered from build(), so normally a no-op; every entry point with a Context
+            // initialises PELog so no component logs with the pre-init (release) levels.
+            PELog.init(context);
             if (!isMainProcess(context)) {
-                PELogger.debug("NetworkChangeReceiver: not the main process, ignoring connectivity change");
+                PELog.v(PESubsystem.NETWORK, "NetworkChangeReceiver: not the main process, ignoring connectivity change");
                 return;
             }
             if (isOnline(context)) {
-                PELogger.debug("NetworkChangeReceiver: Device online");
+                PELog.v(PESubsystem.NETWORK, "NetworkChangeReceiver: Device online");
                 PEPrefs prefs = new PEPrefs(context);
                 if (TextUtils.isEmpty(prefs.getHash()) &&
                         "granted".equals(PushEngage.getNotificationPermissionStatus()) &&
@@ -61,10 +64,12 @@ public class NetworkChangeReceiver extends BroadcastReceiver implements Lifecycl
                 }
                 getDataFromDB(context);
             } else {
-                PELogger.debug("NetworkChangeReceiver: Device offline");
+                PELog.v(PESubsystem.NETWORK, "NetworkChangeReceiver: Device offline");
             }
-        } catch (NullPointerException e) {
-            PELogger.error("NetworkChangeReceiver", e);
+        } catch (Throwable e) {
+            // onReceive runs on the main thread; any uncaught throw (not just the NPE this
+            // used to catch) crashes the host. Contain all of them.
+            PELog.w(PESubsystem.NETWORK, "NetworkChangeReceiver: connectivity change handling failed", e);
         }
     }
 
@@ -73,7 +78,7 @@ public class NetworkChangeReceiver extends BroadcastReceiver implements Lifecycl
         // only one replay pass may run at a time. A pass deletes each row the moment the server
         // accepts it, so any later pass finds the table already drained.
         if (!REPLAY_IN_PROGRESS.compareAndSet(false, true)) {
-            PELogger.debug("NetworkChangeReceiver: click replay already in progress");
+            PELog.v(PESubsystem.NETWORK, "NetworkChangeReceiver: click replay already in progress");
             return;
         }
         peRoomDatabase = PERoomDatabase.getDatabase(context);
@@ -93,7 +98,7 @@ public class NetworkChangeReceiver extends BroadcastReceiver implements Lifecycl
                     // including the sticky broadcast delivered at SDK initialisation, so it is
                     // the first Room open of the process at every launch. A database failure
                     // here must be reported, never allowed to become a launch crash.
-                    PELogger.error("Replay queued notification clicks", e);
+                    PELog.d(PESubsystem.NETWORK, "Replay queued notification clicks failed; unsent clicks stay queued", e);
                     reportReplayFailure(context, e);
                 } finally {
                     REPLAY_IN_PROGRESS.set(false);
@@ -117,7 +122,7 @@ public class NetworkChangeReceiver extends BroadcastReceiver implements Lifecycl
             errorLogRequest.setData(data);
             PEUtilities.addLogs(context, TAG, errorLogRequest);
         } catch (Exception reportFailure) {
-            PELogger.error("Report click replay failure", reportFailure);
+            PELog.d(PESubsystem.NETWORK, "Could not report the click replay failure to the SDK error log", reportFailure);
         }
     }
 

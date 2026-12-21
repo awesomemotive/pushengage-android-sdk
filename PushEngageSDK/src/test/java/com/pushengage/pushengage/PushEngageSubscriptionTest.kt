@@ -31,6 +31,8 @@ class PushEngageSubscriptionTest {
 
     @Before
     fun setUp() {
+        // Retries go to a recorder, never to a real timer that could fire in a later test.
+        PushEngageTestSupport.installRecordingRetryScheduler()
         context = ApplicationProvider.getApplicationContext()
         context.getSharedPreferences("PushEngage", Context.MODE_PRIVATE).edit().clear().commit()
         originalContext = PushEngageTestSupport.getStaticField("context")
@@ -39,6 +41,7 @@ class PushEngageSubscriptionTest {
 
     @After
     fun tearDown() {
+        PushEngageTestSupport.restoreRetryScheduler()
         PushEngageTestSupport.setStaticField("context", originalContext)
         PushEngageTestSupport.setStaticField("prefs", originalPrefs)
     }

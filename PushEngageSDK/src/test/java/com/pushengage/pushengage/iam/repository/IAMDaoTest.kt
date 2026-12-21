@@ -64,7 +64,8 @@ class IAMDaoTest {
             actionsJson = """{"cta":{"type":"open_url","label":"Go","parameters":{"url":"https://x.io"}}}""",
             startDate = start,
             endDate = end,
-            audienceJson = """[{"field":"platform","op":"in","value":["android"]}]""",
+            // "Android" with a capital A: the contract (§3) matches platform exactly and case-sensitively.
+            audienceJson = """[{"field":"platform","op":"in","value":["Android"]}]""",
             frequencyJson = """{"type":"capped","count":3,"interval":86400}""",
             triggerJson = """{"type":"custom","event":"checkout"}"""
         )

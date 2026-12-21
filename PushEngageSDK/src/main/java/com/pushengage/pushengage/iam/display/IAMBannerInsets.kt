@@ -1,9 +1,10 @@
 package com.pushengage.pushengage.iam.display
 
 import android.app.Activity
-import com.pushengage.pushengage.helper.PELogger
 import com.pushengage.pushengage.iam.PEIAMInsets
 import com.pushengage.pushengage.iam.PEIAMInsetsProvider
+import com.pushengage.pushengage.logging.PELog
+import com.pushengage.pushengage.logging.PESubsystem
 import com.pushengage.pushengage.iam.PEIAMMessageInfo
 import com.pushengage.pushengage.iam.PEIAMPosition
 import com.pushengage.pushengage.iam.model.IAMPosition
@@ -36,7 +37,7 @@ internal object IAMBannerInsets {
         val insets: PEIAMInsets? = try {
             current.insetsFor(PEIAMMessageInfo(messageId ?: "", publicPosition, activity))
         } catch (e: Exception) {
-            PELogger.error("In-app message insets provider threw; using the standard layout", e)
+            PELog.wOnce(PESubsystem.IAM, "iam-insets-provider", e) { "In-app message insets provider threw; using the standard layout" }
             return 0
         }
         if (insets == null) return 0

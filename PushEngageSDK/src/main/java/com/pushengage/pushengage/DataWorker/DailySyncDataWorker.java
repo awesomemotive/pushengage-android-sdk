@@ -9,8 +9,10 @@ import androidx.work.WorkerParameters;
 
 import com.pushengage.pushengage.PushEngage;
 import com.pushengage.pushengage.RestClient.RestClient;
-import com.pushengage.pushengage.helper.PELogger;
 import com.pushengage.pushengage.helper.PEPrefs;
+import com.pushengage.pushengage.logging.PEError;
+import com.pushengage.pushengage.logging.PELog;
+import com.pushengage.pushengage.logging.PESubsystem;
 import com.pushengage.pushengage.model.request.UpdateSubscriberStatusRequest;
 import com.pushengage.pushengage.model.response.NetworkResponse;
 
@@ -29,15 +31,15 @@ public class DailySyncDataWorker extends Worker {
     @NonNull
     @Override
     public Result doWork() {
+        // A worker can run in a process where Builder.build() has not run.
+        PELog.init(getApplicationContext());
         prefs = new PEPrefs(getApplicationContext());
         String siteKey = prefs.getSiteKey();
         if (siteKey == null || siteKey.trim().isEmpty()) {
             // WorkManager persists this worker across upgrades with KEEP policy, so a
             // misconfigured install keeps firing daily. Short-circuit to stop the flood
             // and surface the cause in logcat instead of swallowing the 400 silently.
-            PELogger.error(
-                    "App ID is not configured. Call PushEngage.Builder().setAppId(\"YOUR_APP_ID\") during app startup. Daily sync skipped.",
-                    null);
+            PELog.integrationError(PEError.APP_ID_MISSING);
             return Result.success();
         }
         try {
@@ -56,6 +58,9 @@ public class DailySyncDataWorker extends Worker {
                 }
             }
         } catch (Throwable e) {
+            // A worker failure must not stay silent: once per process, then DEBUG.
+            PELog.wOnce(PESubsystem.WORKER, "daily-sync-worker",
+                    "Daily sync failed; tomorrow's run tries again", e);
             return Result.failure();
         }
         return Result.success();

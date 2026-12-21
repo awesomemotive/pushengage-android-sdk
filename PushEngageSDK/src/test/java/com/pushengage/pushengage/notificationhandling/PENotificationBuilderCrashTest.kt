@@ -18,9 +18,7 @@ import org.robolectric.annotation.Config
 /**
  * Crash-scenario tests for PENotificationBuilder.
  *
- * Tests marked "PROVES BUG" will FAIL on current production code because
- * Color.parseColor("#ZZZZZZ") throws IllegalArgumentException and there is
- * no try-catch around it (line 231).
+ * An unusable value in the payload must never stop the notification from being built.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28])
@@ -42,45 +40,36 @@ class PENotificationBuilderCrashTest {
         builder = PENotificationBuilder(context, gson, prefs, mockImageLoader)
     }
 
-    // --- setAccentColor crash tests (PROVES BUG: no try-catch at line 231) ---
+    // --- setAccentColor (QA #60) ---
+    // The API accepts 3- and 6-character colours. Color.parseColor understands only
+    // #RRGGBB / #AARRGGBB, and its IllegalArgumentException used to drop the whole push.
 
-    @Test(expected = IllegalArgumentException::class)
-    fun setAccentColor_invalidHex_crashes() {
-        val payload = FCMPayloadModel(
-            title = "Title", body = "Body",
-            accentColor = "ZZZZZZ", notificationId = 1
-        )
-        builder.createNotificationBuilder(payload, null)
+    private fun colorOf(accent: String): Int = builder.createNotificationBuilder(
+        FCMPayloadModel(title = "Title", body = "Body", accentColor = accent, notificationId = 1), null
+    ).build().color
+
+    @Test
+    fun setAccentColor_threeDigitHex_isExpanded() {
+        assertEquals(0xFFFF0000.toInt(), colorOf("F00"))
+        assertEquals(0xFFAABBCC.toInt(), colorOf("abc"))
     }
 
-    @Test(expected = IllegalArgumentException::class)
-    fun setAccentColor_shortHex_crashes() {
-        val payload = FCMPayloadModel(
-            title = "Title", body = "Body",
-            accentColor = "F", notificationId = 1
-        )
-        builder.createNotificationBuilder(payload, null)
+    @Test
+    fun setAccentColor_sixDigitHex_isUsedAsIs() {
+        assertEquals(0xFFFF5733.toInt(), colorOf("FF5733"))
     }
 
-    @Test(expected = IllegalArgumentException::class)
-    fun setAccentColor_emptyString_crashes() {
-        // Note: accentColor="" passes isNullOrEmpty check? No - empty string returns true for isNullOrEmpty,
-        // so this should NOT enter the branch. Let's test with a single space instead.
-        val payload = FCMPayloadModel(
-            title = "Title", body = "Body",
-            accentColor = " ", notificationId = 1
-        )
-        builder.createNotificationBuilder(payload, null)
+    @Test
+    fun setAccentColor_withHashPrefix_isAccepted() {
+        // "#" + "#FF5733" used to be "##FF5733".
+        assertEquals(0xFFFF5733.toInt(), colorOf("#FF5733"))
     }
 
-    @Test(expected = IllegalArgumentException::class)
-    fun setAccentColor_withHashPrefix_crashes() {
-        // If server sends "#FF5733", code does "#" + "#FF5733" = "##FF5733"
-        val payload = FCMPayloadModel(
-            title = "Title", body = "Body",
-            accentColor = "#FF5733", notificationId = 1
-        )
-        builder.createNotificationBuilder(payload, null)
+    @Test
+    fun setAccentColor_unparseable_keepsTheDefaultColourAndBuildsThePush() {
+        for (bad in listOf("ZZZZZZ", "F", " ", "F00F0", "#")) {
+            assertEquals("accent '$bad' keeps the default colour", NotificationCompat.COLOR_DEFAULT, colorOf(bad))
+        }
     }
 
     // --- createClickPendingIntent with null notificationId ---
