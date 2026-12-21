@@ -12,7 +12,8 @@ import androidx.fragment.app.FragmentActivity;
 import androidx.fragment.app.FragmentManager;
 import com.pushengage.pushengage.Callbacks.PushEngagePermissionCallback;
 import com.pushengage.pushengage.PushEngage;
-import com.pushengage.pushengage.helper.PELogger;
+import com.pushengage.pushengage.logging.PELog;
+import com.pushengage.pushengage.logging.PESubsystem;
 import com.pushengage.pushengage.helper.PEConstants;
 
 /**
@@ -37,7 +38,7 @@ public class PEPermissionFragment extends Fragment {
      */
     public static void requestPermission(ComponentActivity activity, PushEngagePermissionCallback callback) {
         if (activity == null) {
-            PELogger.error("Activity cannot be null for permission request", null);
+            PELog.w(PESubsystem.PERMISSION, "Activity cannot be null for permission request");
             if (callback != null) {
                 callback.onPermissionResult(false, new Error("Activity cannot be null"));
             }
@@ -45,22 +46,22 @@ public class PEPermissionFragment extends Fragment {
         }
 
         if (callback == null) {
-            PELogger.error("Callback cannot be null for permission request", null);
+            PELog.w(PESubsystem.PERMISSION, "Callback cannot be null for permission request; the request was ignored.");
             return;
         }
 
         try {
             // Check if ComponentActivity extends FragmentActivity
             if (activity instanceof FragmentActivity) {
-                PELogger.debug("ComponentActivity extends FragmentActivity - using fragment approach");
+                PELog.d(PESubsystem.PERMISSION, "ComponentActivity extends FragmentActivity - using fragment approach");
                 FragmentActivity fragmentActivity = (FragmentActivity) activity;
                 requestPermissionWithFragment(fragmentActivity, callback);
             } else {
-                PELogger.debug("Pure ComponentActivity - using invisible helper activity");
+                PELog.d(PESubsystem.PERMISSION, "Pure ComponentActivity - using invisible helper activity");
                 PEPermissionHelperActivity.requestPermission(activity, callback);
             }
         } catch (Exception e) {
-            PELogger.error("Error requesting notification permission", e);
+            PELog.w(PESubsystem.PERMISSION, "Error requesting notification permission", e);
             callback.onPermissionResult(false, new Error("Failed to request permission: " + e.getMessage()));
         }
     }
@@ -88,7 +89,7 @@ public class PEPermissionFragment extends Fragment {
                     .commitNow();
 
         } catch (Exception e) {
-            PELogger.error("Error requesting notification permission with fragment", e);
+            PELog.w(PESubsystem.PERMISSION, "Error requesting notification permission with fragment", e);
             callback.onPermissionResult(false, new Error("Failed to request permission: " + e.getMessage()));
         }
     }
@@ -102,20 +103,20 @@ public class PEPermissionFragment extends Fragment {
 
         // For Android 13+ (API 33+), request POST_NOTIFICATIONS permission
         if (Build.VERSION.SDK_INT >= 33) {
-            PELogger.debug("Requesting POST_NOTIFICATIONS permission - system dialog should appear");
+            PELog.d(PESubsystem.PERMISSION, "Requesting POST_NOTIFICATIONS permission - system dialog should appear");
             requestNotificationPermission();
         } else {
             // For versions below Android 13, notification permission is granted by default
-            PELogger.debug("Permission not required for Android version below 13");
+            PELog.d(PESubsystem.PERMISSION, "Permission not required for Android version below 13");
             handlePermissionResultAndCleanup(true, null);
         }
     }
 
     @RequiresApi(33)
     private void requestNotificationPermission() {
-        PELogger.debug("=== REQUESTING SYSTEM PERMISSION ===");
+        PELog.v(PESubsystem.PERMISSION, "Requesting the system permission");
         if (getContext() == null) {
-            PELogger.error("Context is null - cannot request permission", null);
+            PELog.w(PESubsystem.PERMISSION, "Context is null - cannot request permission");
             handlePermissionResultAndCleanup(false, new Error("Context is null"));
             return;
         }
@@ -124,7 +125,7 @@ public class PEPermissionFragment extends Fragment {
 
         if (permissionState == PackageManager.PERMISSION_GRANTED) {
             // Permission already granted
-            PELogger.debug("Notification permission already granted - skipping dialog");
+            PELog.d(PESubsystem.PERMISSION, "Notification permission already granted - skipping dialog");
             handlePermissionResultAndCleanup(true, null);
         } else {
             // Request permission using fragment approach
@@ -139,10 +140,10 @@ public class PEPermissionFragment extends Fragment {
 
         if (requestCode == PERMISSION_REQUEST_CODE) {
             boolean granted = grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
-            PELogger.debug("Final result: " + (granted ? "GRANTED" : "DENIED"));
+            PELog.d(PESubsystem.PERMISSION, "Final result: " + (granted ? "GRANTED" : "DENIED"));
             handlePermissionResultAndCleanup(granted, granted ? null : new Error("Permission denied"));
         } else {
-            PELogger.debug("Unknown request code - ignoring");
+            PELog.v(PESubsystem.PERMISSION, "Unknown request code - ignoring");
         }
     }
 
@@ -157,7 +158,7 @@ public class PEPermissionFragment extends Fragment {
         try {
             // If permission is granted, automatically call subscribe
             if (granted) {
-                PELogger.debug("Permission granted, automatically calling subscribe");
+                PELog.d(PESubsystem.PERMISSION, "Permission granted, automatically calling subscribe");
                 PushEngage.subscribe();
             }
 
@@ -166,7 +167,7 @@ public class PEPermissionFragment extends Fragment {
                 callback.onPermissionResult(granted, error);
             }
         } catch (Exception e) {
-            PELogger.error("Error invoking permission callback", e);
+            PELog.w(PESubsystem.PERMISSION, "Error invoking permission callback", e);
         }
     }
 
@@ -192,7 +193,7 @@ public class PEPermissionFragment extends Fragment {
                 getFragmentManager().beginTransaction().remove(this).commitAllowingStateLoss();
             }
         } catch (Exception e) {
-            PELogger.error("Error removing permission fragment", e);
+            PELog.d(PESubsystem.PERMISSION, "Error removing permission fragment", e);
         }
 
         // Clear callback to prevent memory leaks

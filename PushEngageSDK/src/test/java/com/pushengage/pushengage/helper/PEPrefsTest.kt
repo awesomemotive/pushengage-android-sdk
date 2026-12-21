@@ -224,4 +224,5 @@ class PEPrefsTest {
         prefs.badgeCount = 0
         assertEquals(0, prefs.badgeCount)
     }
+
 }

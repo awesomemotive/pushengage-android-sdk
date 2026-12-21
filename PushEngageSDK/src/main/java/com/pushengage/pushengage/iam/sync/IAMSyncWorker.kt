@@ -5,8 +5,9 @@ import androidx.work.Worker
 import androidx.work.WorkerParameters
 import com.pushengage.pushengage.iam.analytics.IAMAnalyticsManager
 import com.pushengage.pushengage.iam.repository.IAMRepository
-import com.pushengage.pushengage.helper.PELogger
 import com.pushengage.pushengage.helper.PEPrefs
+import com.pushengage.pushengage.logging.PELog
+import com.pushengage.pushengage.logging.PESubsystem
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -19,7 +20,9 @@ internal class IAMSyncWorker(
 ) : Worker(appContext, params) {
     
     override fun doWork(): Result {
-        PELogger.debug("Starting background sync of IAM messages")
+        // A worker can run in a process where Builder.build() has not run.
+        PELog.init(applicationContext)
+        PELog.d(PESubsystem.IAM) { "Starting background sync of IAM messages" }
         
         try {
             // IAM fetches campaigns with the site_key (App ID) alone — it does not
@@ -28,7 +31,7 @@ internal class IAMSyncWorker(
             val pePrefs = PEPrefs(applicationContext)
             val siteKey = pePrefs.siteKey
             if (siteKey.isNullOrEmpty()) {
-                PELogger.debug("No App ID configured, skipping IAM sync")
+                PELog.d(PESubsystem.IAM) { "No App ID configured, skipping IAM sync" }
                 return Result.failure()
             }
 
@@ -54,7 +57,7 @@ internal class IAMSyncWorker(
             val completed = syncLatch.await(SYNC_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             
             if (!completed) {
-                PELogger.error("Sync timed out after $SYNC_TIMEOUT_SECONDS seconds")
+                PELog.d(PESubsystem.IAM) { "Background IAM sync timed out after $SYNC_TIMEOUT_SECONDS seconds; WorkManager retries it" }
                 return Result.retry()
             }
             
@@ -64,11 +67,13 @@ internal class IAMSyncWorker(
             // same records twice.
             IAMAnalyticsManager.drainPendingAnalytics(repository, syncManager)
             
-            PELogger.debug("Background sync completed with result: $syncResult")
+            PELog.d(PESubsystem.IAM) { "Background sync completed with result: $syncResult" }
             
             return if (syncResult) Result.success() else Result.retry()
         } catch (e: Exception) {
-            PELogger.error("Error during background sync: ${e.message}")
+            PELog.wOnce(PESubsystem.IAM, "iam-sync-worker", e) {
+                "Background in-app message sync failed; WorkManager retries it"
+            }
             return Result.retry()
         }
     }

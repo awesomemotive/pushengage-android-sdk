@@ -13,6 +13,8 @@ import com.pushengage.pushengage.iam.model.IAMPosition
 import com.pushengage.pushengage.iam.model.IAMTriggerCondition
 import com.pushengage.pushengage.iam.repository.IAMRepository
 import com.pushengage.pushengage.iam.rules.IAMDevicePropertiesManager
+import com.pushengage.pushengage.logging.PELog
+import com.pushengage.pushengage.logging.PELogLevel
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -27,6 +29,7 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLog
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -72,7 +75,7 @@ class IAMControllerImplTest {
     fun tearDown() {
         controller.shutdown()
         if (factoryWired) setFactoryInstance(null)
-        com.pushengage.pushengage.helper.PELogger.enableLogging(false)
+        PELog.resetForTest()
         // Restore the database singleton a query-recorder test replaced. Other
         // test classes bind the static IAMRepository.getInstance singleton to
         // the CURRENT database instance — leaving a different instance (or
@@ -216,7 +219,8 @@ class IAMControllerImplTest {
     @Test
     fun `initialize performs no IAM database work on the main thread even with logging enabled`() {
         val mainThreadQueries = installIamQueryRecorder(mainThreadOnly = true)
-        com.pushengage.pushengage.helper.PELogger.enableLogging(true)
+        // VERBOSE is the level that turns the database summary on.
+        PELog.setLevel(PELogLevel.VERBOSE)
 
         controller.initialize(context, prefs) // runs on the main thread, like Application.onCreate
 
@@ -228,8 +232,35 @@ class IAMControllerImplTest {
     }
 
     @Test
-    fun `initialize with logging disabled never reads the campaign store for the debug summary`() {
+    fun `initialize at VERBOSE logs the database summary from the background executor`() {
+        PELog.setLevel(PELogLevel.VERBOSE)
+        ShadowLog.clear()
+        val mainThread = android.os.Looper.getMainLooper().thread
+        val summaryThreads = java.util.concurrent.CopyOnWriteArrayList<Thread>()
+        PELog.addSink(object : com.pushengage.pushengage.logging.PELogSink {
+            override fun log(event: com.pushengage.pushengage.logging.PELogEvent) {
+                if (event.message.startsWith("[IAM] IAM Database Summary")) summaryThreads += Thread.currentThread()
+            }
+        })
+
+        controller.initialize(context, prefs)
+
+        drainBackgroundWork()
+        val summary = ShadowLog.getLogs().filter {
+            it.tag == PELog.TAG && it.msg.startsWith("[IAM] IAM Database Summary on Initialization")
+        }
+        assertEquals(summary.map { it.msg }.toString(), 1, summary.size)
+        assertEquals(android.util.Log.VERBOSE, summary.single().type)
+        // It reads every IAM table: never on the main thread, where initialize() runs.
+        assertEquals(1, summaryThreads.size)
+        assertTrue("summary logged on the main thread", summaryThreads.single() !== mainThread)
+    }
+
+    @Test
+    fun `initialize below VERBOSE never reads the campaign store for the debug summary`() {
         val allQueries = installIamQueryRecorder(mainThreadOnly = false)
+        // DEBUG is the default in every debuggable app: the summary must stay off there.
+        PELog.setLevel(PELogLevel.DEBUG)
 
         controller.initialize(context, prefs)
 
@@ -240,7 +271,7 @@ class IAMControllerImplTest {
         // concatenates the HTML of every stored campaign.
         val reads = allQueries.filter { it.trimStart().uppercase().startsWith("SELECT") }
         assertTrue(
-            "with logging disabled, initialize must not read IAM tables, but ran: $reads",
+            "below VERBOSE, initialize must not read IAM tables, but ran: $reads",
             reads.isEmpty()
         )
         assertTrue(

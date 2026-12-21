@@ -1,7 +1,9 @@
 package com.pushengage.pushengage.notificationhandling
 
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.text.TextUtils
 import androidx.appcompat.app.AppCompatActivity
@@ -9,7 +11,8 @@ import com.google.gson.Gson
 import com.google.gson.GsonBuilder
 import com.pushengage.pushengage.Service.NotificationService
 import com.pushengage.pushengage.helper.PEConstants
-import com.pushengage.pushengage.helper.PELogger
+import com.pushengage.pushengage.logging.PELog
+import com.pushengage.pushengage.logging.PESubsystem
 import com.pushengage.pushengage.model.PEActionButton
 import com.pushengage.pushengage.model.PENotification
 import com.pushengage.pushengage.model.PENotificationAction
@@ -18,11 +21,15 @@ import com.pushengage.pushengage.model.PENotificationOpenResult
 import com.pushengage.pushengage.model.payload.FCMPayloadModel
 import org.json.JSONArray
 import java.math.BigDecimal
+import java.util.UUID
 
 
 internal class PENotificationHandlerActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // A notification click can start a cold process in which build() never ran: read
+        // the debuggable flag before the first log line so the build default level applies.
+        PELog.init(applicationContext)
         handleIntent()
     }
 
@@ -74,25 +81,95 @@ internal class PENotificationHandlerActivity : AppCompatActivity() {
      * @return whether the link was opened
      */
     private fun openUrlOrLaunchApp(url: String?, data: HashMap<String, String>?): Boolean {
-        if (!TextUtils.isEmpty(url)) {
-            try {
-                val i = Intent(Intent.ACTION_VIEW)
+        if (TextUtils.isEmpty(url)) {
+            //deepLink or url not available, app is launched with additional data. User can handle navigation in their launch screen.
+            launchMainPackage(data, url)
+            return false
+        }
+        try {
+            // A notification payload URL is attacker-reachable (authored by the backend or
+            // a dashboard user). Opening it with a bare ACTION_VIEW handed the notification's
+            // data to any app registered for the scheme and could reach components that
+            // never agreed to be opened from a link. A push link now gets exactly the power
+            // of a link on a web page:
+            //  - http/https: open as a browsable link. The data extra goes only to the
+            //    host's own App Link handler, never to a browser or another app.
+            //  - content:, file:, intent:, javascript:, data: and android-app: are never
+            //    opened: a web page cannot open them either. The app is launched instead.
+            //  - another scheme the host handles (its own deep links, e.g. app://...):
+            //    open it inside the host's own package, with the data extra.
+            //  - otherwise (tel:, mailto:, market:, another app's deep link): open it as a
+            //    browsable link, like a browser does, so only apps that accept browser
+            //    links are reached, and without the data extra.
+            //  - nothing accepts it: launch the app with the URL, so the launch screen can
+            //    handle navigation itself.
+            // normalizeScheme(): Android matches intent-filter schemes case-sensitively, so
+            // "HTTPS://…" or "APP://…" reached no browser and no host screen at all.
+            val uri = Uri.parse(url).normalizeScheme()
+            val scheme = uri.scheme?.lowercase()
+            if (scheme == "http" || scheme == "https") {
+                val i = Intent(Intent.ACTION_VIEW, uri)
+                i.addCategory(Intent.CATEGORY_BROWSABLE)
                 i.flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                i.data = Uri.parse(url)
-                val gson = Gson()
-                val data = gson.toJson(data)
-                i.putExtra(PEConstants.DATA_EXTRA, data)
+                if (i.resolveActivity(packageManager)?.packageName == packageName) {
+                    i.setPackage(packageName)
+                    i.putExtra(PEConstants.DATA_EXTRA, Gson().toJson(data))
+                    makeUnique(i)
+                }
                 startActivity(i)
                 return true
-            } catch (e: Exception) {
-                PELogger.error("Handle navigation",e)
+            }
+            if (scheme == null || scheme in NEVER_OPENED_SCHEMES) {
+                PELog.d(PESubsystem.NOTIFICATION) {
+                    if (scheme == null) "Notification URL has no scheme; launching the app with it so the launch screen can handle it"
+                    else "Notification URLs with '$scheme:' are not opened; launching the app with the URL so the launch screen can handle it"
+                }
+                launchMainPackage(data, url)
+                return false
+            }
+            val own = Intent(Intent.ACTION_VIEW, uri)
+            own.setPackage(packageName)
+            own.flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            own.putExtra(PEConstants.DATA_EXTRA, Gson().toJson(data))
+            makeUnique(own)
+            if (own.resolveActivity(packageManager) != null) {
+                startActivity(own)
+                return true
+            }
+            // Not resolved first: on Android 11+ package visibility hides other
+            // apps from resolveActivity, but startActivity still reaches them.
+            val link = Intent(Intent.ACTION_VIEW, uri)
+            link.addCategory(Intent.CATEGORY_BROWSABLE)
+            link.flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            try {
+                startActivity(link)
+                return true
+            } catch (e: ActivityNotFoundException) {
+                PELog.d(PESubsystem.NOTIFICATION) {
+                    "No app opens '$scheme:' links; launching the app with the URL so the launch screen can handle it (add an intent-filter to open it directly)"
+                }
                 launchMainPackage(data, url)
             }
-        } else {
-            //deepLink or url not available, app is launched with additional data. User can handle navigation in their launch screen.
+        } catch (e: Exception) {
+            PELog.d(PESubsystem.NOTIFICATION, e) { "Could not open the notification URL; launching the app with it instead" }
             launchMainPackage(data, url)
         }
         return false
+    }
+
+    /**
+     * Makes a link into the app open its screen on every tap. This activity runs in its own
+     * task (taskAffinity=""), so a link that cold-starts the app becomes the root intent of
+     * the app's task. A later tap on the same link then matches that root, and Android only
+     * brings the task to the front on whatever screen is open (START_TASK_TO_FRONT), while
+     * the open result still says the SDK opened the link. A unique identifier makes each tap
+     * a different intent, so the screen opens on top, as it does for any other link. Android
+     * 9 and older have no identifier and keep the old behaviour.
+     */
+    private fun makeUnique(link: Intent) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            link.identifier = UUID.randomUUID().toString()
+        }
     }
 
     private fun buildOpenResult(tag: String?,
@@ -167,7 +244,9 @@ internal class PENotificationHandlerActivity : AppCompatActivity() {
                         url = button?.url?.takeIf { it.isNotEmpty() })
             }
         } catch (e: Exception) {
-            PELogger.error("Notification open result: could not read the action buttons", e)
+            PELog.wOnceInDebug(PESubsystem.NOTIFICATION, "open-result-action-buttons", e) {
+                "Notification open result: could not read the action buttons; the result has none"
+            }
             emptyList()
         }
     }
@@ -185,8 +264,17 @@ internal class PENotificationHandlerActivity : AppCompatActivity() {
             intent?.putExtra(PEConstants.URL_EXTRA, url)
             applicationContext.startActivity(intent)
         } catch (e: Exception) {
-            PELogger.error("Launch main package", e)
+            PELog.w(PESubsystem.NOTIFICATION, e) { "Launch main package: could not launch the app from the notification" }
         }
     }
 
+    private companion object {
+        /**
+         * Schemes a notification URL never opens, even in the host: they read local or
+         * other apps' data (content:, file:), target components directly (intent:,
+         * android-app:) or run code (javascript:, data:). A browser does not open them from a
+         * web page either.
+         */
+        val NEVER_OPENED_SCHEMES = setOf("content", "file", "intent", "android-app", "javascript", "data")
+    }
 }

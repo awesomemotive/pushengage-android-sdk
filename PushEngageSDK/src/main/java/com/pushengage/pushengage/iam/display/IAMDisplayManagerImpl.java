@@ -6,15 +6,17 @@ import android.app.Activity;
 import android.content.Context;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
+import android.os.Handler;
 import android.os.Looper;
 
-import com.pushengage.pushengage.helper.PELogger;
 import com.pushengage.pushengage.iam.action.IAMActionHandler;
 import com.pushengage.pushengage.iam.action.IAMCustomActionHandler;
 import com.pushengage.pushengage.iam.analytics.IAMAnalyticsManager;
 import com.pushengage.pushengage.iam.model.IAMAction;
 import com.pushengage.pushengage.iam.model.IAMMessage;
 import com.pushengage.pushengage.iam.repository.IAMRepository;
+import com.pushengage.pushengage.logging.PELog;
+import com.pushengage.pushengage.logging.PESubsystem;
 import kotlin.Unit;
 
 import org.json.JSONException;
@@ -55,15 +57,26 @@ public class IAMDisplayManagerImpl implements IAMDisplayManager {
     private volatile boolean isPaused = false;
     private volatile boolean isAnimatingDismissal = false;
     private volatile boolean isHandlingConfigChange = false;
+    // True once a button action has been handled for the message on screen. Every
+    // recognised action closes the message, so a second tap (a fast double tap, or a
+    // tap during the exit animation) must not run the action or count a click again.
+    // Reset for each new display; survives a rotation re-attach of the same display.
+    private volatile boolean actionHandledForDisplay = false;
 
     private final IAMAnalyticsManager analyticsManager;
 
     // Pending auto-dismiss timer. Tracked so it can be cancelled when the
     // message ends early — a live timer from message A must never fire into
-    // message B's display session, and the pending runnable pins the posting
-    // activity's decor view until it runs.
-    private android.view.View autoDismissAnchor = null;
+    // message B's display session. Posted to a main-thread Handler rather than
+    // a view: a view that has been detached (the old activity after a rotation)
+    // queues posts until it is attached again, so the timer would never run and
+    // removeCallbacks could no longer reach it.
+    private final Handler autoDismissHandler = new Handler(Looper.getMainLooper());
     private Runnable autoDismissRunnable = null;
+    // The message whose timer has been started, so the two ways a message can
+    // appear (its entry animation, or a re-display after a rotation that came
+    // before the animation) start it only once.
+    private String autoDismissMessageId = null;
 
     // Add message completion listener. Volatile: set from whichever thread
     // dispatched the display, consumed on the main thread when the message ends.
@@ -94,7 +107,7 @@ public class IAMDisplayManagerImpl implements IAMDisplayManager {
 
     public void updateContext(Context newContext) {
         if (newContext == null) {
-            PELogger.error("Context cannot be null", new IllegalArgumentException());
+            PELog.d(PESubsystem.IAM, "updateContext: context is null; keeping the previous one", new IllegalArgumentException());
             return;
         }
 
@@ -109,7 +122,7 @@ public class IAMDisplayManagerImpl implements IAMDisplayManager {
             // run — and a WebView built on the application context has no window
             // to size against anyway.
         } else {
-            PELogger.error("Failed to get application context", new IllegalStateException());
+            PELog.d(PESubsystem.IAM, "updateContext: no application context; keeping the previous one", new IllegalStateException());
         }
     }
 
@@ -132,7 +145,7 @@ public class IAMDisplayManagerImpl implements IAMDisplayManager {
 
     @Override
     public void initialize() {
-        PELogger.debug("IAM Display Manager initialized");
+        PELog.v(PESubsystem.IAM, "IAM Display Manager initialized");
     }
 
     /**
@@ -154,8 +167,23 @@ public class IAMDisplayManagerImpl implements IAMDisplayManager {
             parent.removeView(webViewContainer);
         }
 
-        // Update the container with new activity context
-        webViewContainer.updateContext(newActivity);
+        // Update the container with new activity context. This rebuilds the WebView, which
+        // throws when the device's WebView provider is missing, disabled or mid-update — the
+        // same failure the first construction already guards against. Unguarded here it would
+        // crash the host from a lifecycle callback, so end the message instead.
+        try {
+            webViewContainer.updateContext(newActivity);
+        } catch (Exception | LinkageError e) {
+            PELog.wOnce(PESubsystem.IAM, "iam-webview-unavailable",
+                    "The device's WebView is unavailable; the in-app message on screen was closed", e);
+            Runnable listener = messageCompletionListener;
+            cleanup();
+            if (listener != null) {
+                // Let the queue mark the message complete and move on.
+                listener.run();
+            }
+            return;
+        }
 
         // Re-display the message without recording impression or starting auto-dismiss
         displayMessageInternal(currentMessage, true);
@@ -166,28 +194,28 @@ public class IAMDisplayManagerImpl implements IAMDisplayManager {
     @Override
     public boolean displayMessage(IAMMessage message, Activity activity) {
         if (message == null) {
-            PELogger.debug("displayMessage: Cannot display null message");
+            PELog.d(PESubsystem.IAM, "displayMessage: Cannot display null message");
             return false;
         }
 
         if (isDisplaying) {
-            PELogger.debug("displayMessage: Already displaying a message, can't display " + message.id);
+            PELog.d(PESubsystem.IAM, "displayMessage: Already displaying a message, can't display " + message.id);
             return false;
         }
 
         if (isPaused) {
-            PELogger.debug("displayMessage: Display manager is paused, can't display " + message.id);
+            PELog.d(PESubsystem.IAM, "displayMessage: Display manager is paused, can't display " + message.id);
             return false;
         }
 
-        PELogger.debug("displayMessage: Setting up to display message " + message.id +
+        PELog.v(PESubsystem.IAM, "displayMessage: Setting up to display message " + message.id +
                 " with position " + message.position + " in " + activity.getClass().getSimpleName());
 
         currentActivity = new WeakReference<>(activity);
 
         // Ensure we run on the UI thread
         if (Looper.myLooper() == Looper.getMainLooper()) {
-            PELogger.debug("displayMessage: Already on main thread, displaying message " + message.id);
+            PELog.v(PESubsystem.IAM, "displayMessage: Already on main thread, displaying message " + message.id);
             return displayMessageInternal(message, false);
         } else {
             // Post the display to the main thread and return true, meaning
@@ -196,15 +224,15 @@ public class IAMDisplayManagerImpl implements IAMDisplayManager {
             // and advanced — so a second queued message displayed over the first.
             // If the posted display fails, fire the completion listener so the
             // queue advances past the dead message instead of stalling.
-            PELogger.debug("displayMessage: Not on main thread, posting to main thread for message " + message.id);
+            PELog.v(PESubsystem.IAM, "displayMessage: Not on main thread, posting to main thread for message " + message.id);
             activity.runOnUiThread(() -> {
                 boolean ok = displayMessageInternal(message, false);
-                PELogger.debug("displayMessage: Result of displaying message " + message.id + " is " + ok);
+                PELog.v(PESubsystem.IAM, "displayMessage: Result of displaying message " + message.id + " is " + ok);
                 if (!ok && !isDisplaying) {
                     Runnable listener = messageCompletionListener;
                     messageCompletionListener = null;
                     if (listener != null) {
-                        PELogger.debug("displayMessage: Scheduled display failed for " + message.id
+                        PELog.d(PESubsystem.IAM, "displayMessage: Scheduled display failed for " + message.id
                                 + ", advancing queue");
                         listener.run();
                     }
@@ -292,7 +320,7 @@ public class IAMDisplayManagerImpl implements IAMDisplayManager {
                 return;
             }
         }
-        PELogger.debug("reattachIfNotHostedBy: container is not hosted by "
+        PELog.d(PESubsystem.IAM, "reattachIfNotHostedBy: container is not hosted by "
                 + activity.getClass().getSimpleName() + " — re-attaching");
         handleConfigurationChange(activity, true);
     }
@@ -313,13 +341,13 @@ public class IAMDisplayManagerImpl implements IAMDisplayManager {
 
     private boolean displayMessageInternal(IAMMessage message, boolean isConfigChange) {
         if (message == null) {
-            PELogger.debug("displayMessageInternal: Message is null");
+            PELog.d(PESubsystem.IAM, "displayMessageInternal: Message is null");
             return false;
         }
 
         Activity activity = currentActivity != null ? currentActivity.get() : null;
         if (activity == null) {
-            PELogger.debug("displayMessageInternal: Activity reference is null or cleared for message " + message.id);
+            PELog.d(PESubsystem.IAM, "displayMessageInternal: Activity reference is null or cleared for message " + message.id);
             return false;
         }
 
@@ -340,7 +368,7 @@ public class IAMDisplayManagerImpl implements IAMDisplayManager {
         // Both flags are needed. A finishing activity is not yet destroyed, and a
         // destroyed one does not necessarily report isFinishing.
         if (isActivityGone(activity)) {
-            PELogger.debug("displayMessageInternal: activity " + activity.getClass().getSimpleName()
+            PELog.d(PESubsystem.IAM, "displayMessageInternal: activity " + activity.getClass().getSimpleName()
                     + " is finishing or destroyed — not displaying " + message.id);
             return false;
         }
@@ -353,12 +381,12 @@ public class IAMDisplayManagerImpl implements IAMDisplayManager {
         synchronized (displayLock) {
             if (!isConfigChange && isDisplaying && currentMessage != null
                     && currentMessage.id.equals(message.id)) {
-                PELogger.debug("displayMessageInternal: Already displaying this message: " + message.id);
+                PELog.v(PESubsystem.IAM, "displayMessageInternal: Already displaying this message: " + message.id);
                 return false;
             }
         }
 
-        PELogger.debug("displayMessageInternal: Setting up WebView container for message " + message.id +
+        PELog.v(PESubsystem.IAM, "displayMessageInternal: Setting up WebView container for message " + message.id +
                 " with position " + message.position);
 
         // Anchor the overlay to the activity content view (android.R.id.content)
@@ -370,19 +398,20 @@ public class IAMDisplayManagerImpl implements IAMDisplayManager {
         // area the app itself draws into, regardless of host window config.
         ViewGroup rootView = activity.findViewById(android.R.id.content);
         if (rootView == null) {
-            PELogger.debug("displayMessageInternal: Could not find content view in activity");
+            PELog.d(PESubsystem.IAM, "displayMessageInternal: Could not find content view in activity");
             return false;
         }
 
         if (webViewContainer == null) {
-            PELogger.debug("displayMessageInternal: Creating new WebView container");
+            PELog.v(PESubsystem.IAM, "displayMessageInternal: Creating new WebView container");
             try {
                 webViewContainer = new IAMWebViewContainer(activity);
             } catch (Exception | LinkageError e) {
                 // Devices whose WebView provider is missing, disabled or mid-update throw
                 // from the WebView constructor. Skip the message rather than crash the host;
                 // returning false lets the queue mark it complete and move on.
-                PELogger.error("displayMessageInternal: WebView unavailable, skipping message " + message.id, e);
+                PELog.wOnce(PESubsystem.IAM, "iam-webview-unavailable",
+                        "The device's WebView is unavailable; in-app message " + message.id + " was not shown", e);
                 return false;
             }
         }
@@ -394,12 +423,12 @@ public class IAMDisplayManagerImpl implements IAMDisplayManager {
         // whose buttons routed nowhere ("No parent action handler found") —
         // undismissable, blocking the queue.
         webViewContainer.setDismissListener(() -> {
-            PELogger.debug("displayMessageInternal: Dismiss listener triggered");
+            PELog.v(PESubsystem.IAM, "displayMessageInternal: Dismiss listener triggered");
             dismissCurrentMessage();
             return Unit.INSTANCE;
         });
         webViewContainer.setActionListener(actionId -> {
-            PELogger.debug("displayMessageInternal: Action listener triggered: " + actionId);
+            PELog.v(PESubsystem.IAM, "displayMessageInternal: Action listener triggered: " + actionId);
             handleAction(actionId);
             return Unit.INSTANCE;
         });
@@ -408,7 +437,7 @@ public class IAMDisplayManagerImpl implements IAMDisplayManager {
         // instance holds the DESTROYED activity, so permission requests and
         // URL intents after a rotation would target a dead activity.
         if (actionHandler == null || isConfigChange) {
-            PELogger.debug("displayMessageInternal: Creating action handler");
+            PELog.v(PESubsystem.IAM, "displayMessageInternal: Creating action handler");
             actionHandler = new IAMActionHandler(activity);
             if (customActionHandler != null) {
                 actionHandler.setCustomActionHandler(customActionHandler);
@@ -419,7 +448,7 @@ public class IAMDisplayManagerImpl implements IAMDisplayManager {
             actionHandler.setPermissionResultCallback(new IAMPermissionResultCallback() {
                 @Override
                 public void onPermissionResult(int requestCode, boolean granted) {
-                    PELogger.debug("Permission result received in IAM: " + (granted ? "granted" : "denied"));
+                    PELog.d(PESubsystem.IAM, "Permission result received in IAM: " + (granted ? "granted" : "denied"));
                 }
             });
         }
@@ -430,6 +459,9 @@ public class IAMDisplayManagerImpl implements IAMDisplayManager {
         if (!isConfigChange) {
             final IAMWebViewContainer animatingContainer = webViewContainer;
             webViewContainer.armEntryAnimation(() -> {
+                // The message becomes visible now, so its display duration starts
+                // now, not when its content started loading.
+                startAutoDismiss(message);
                 IAMAnimationUtil.INSTANCE.animateEntry(
                         animatingContainer.animationTarget(),
                         message.position,
@@ -445,7 +477,7 @@ public class IAMDisplayManagerImpl implements IAMDisplayManager {
         webViewContainer.setDismissOnTap(message.shouldDismissOnTap);
 
         // Load the message content
-        PELogger.debug("displayMessageInternal: Loading HTML content for message " + message.id);
+        PELog.v(PESubsystem.IAM, "displayMessageInternal: Loading HTML content for message " + message.id);
         webViewContainer.loadContent(message.htmlContent);
 
         // Update container with message position - we will pass 0 as the initial
@@ -457,7 +489,7 @@ public class IAMDisplayManagerImpl implements IAMDisplayManager {
 
         // Add to root view if not already attached
         if (webViewContainer.getParent() == null) {
-            PELogger.debug("displayMessageInternal: Adding WebView container to activity root view");
+            PELog.v(PESubsystem.IAM, "displayMessageInternal: Adding WebView container to activity root view");
 
             // Set proper FrameLayout parameters for the container
             FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
@@ -465,9 +497,9 @@ public class IAMDisplayManagerImpl implements IAMDisplayManager {
                     ViewGroup.LayoutParams.MATCH_PARENT);
 
             rootView.addView(webViewContainer, params);
-            PELogger.debug("displayMessageInternal: WebView container added with MATCH_PARENT dimensions");
+            PELog.v(PESubsystem.IAM, "displayMessageInternal: WebView container added with MATCH_PARENT dimensions");
         } else {
-            PELogger.debug("displayMessageInternal: WebView container already in view hierarchy");
+            PELog.v(PESubsystem.IAM, "displayMessageInternal: WebView container already in view hierarchy");
         }
 
         // Only update state if not handling config change
@@ -476,50 +508,74 @@ public class IAMDisplayManagerImpl implements IAMDisplayManager {
                 // Store current message
                 currentMessage = message;
                 isDisplaying = true;
-
-                // Set up auto-dismiss if needed
-                if (message.displayDuration > 0) {
-                    PELogger.debug("displayMessageInternal: Setting up auto-dismiss for " + message.displayDuration
-                            + " seconds");
-                    cancelAutoDismiss();
-                    final String autoDismissMessageId = message.id;
-                    autoDismissAnchor = activity.getWindow().getDecorView();
-                    autoDismissRunnable = () -> {
-                        // Guard by message id as well as cancellation: only the
-                        // message that scheduled this timer may be auto-dismissed.
-                        synchronized (displayLock) {
-                            if (currentMessage == null || !currentMessage.id.equals(autoDismissMessageId)) {
-                                return;
-                            }
-                        }
-                        dismissCurrentMessage();
-                    };
-                    autoDismissAnchor.postDelayed(autoDismissRunnable, message.displayDuration * 1000L);
-                }
+                // A new display: its buttons have not been answered yet.
+                actionHandledForDisplay = false;
+                // The auto-dismiss timer starts when the message appears: see
+                // armEntryAnimation above.
             }
         } else {
-            PELogger.debug(
+            PELog.v(PESubsystem.IAM, 
                     "displayMessageInternal: Configuration change - not recording display for message " + message.id);
             synchronized (displayLock) {
                 // Just update the current message reference
                 currentMessage = message;
                 isDisplaying = true;
             }
+            // A re-display after a rotation appears at once, without an entry
+            // animation. If the rotation came before the message first appeared,
+            // its timer has not started yet, so start it here. A timer that is
+            // already running keeps its original deadline.
+            startAutoDismiss(message);
         }
 
         return true;
     }
 
     /**
-     * Cancels a pending auto-dismiss timer and releases the decor view it was
-     * posted to. Must be called whenever the current display session ends.
+     * Starts the auto-dismiss timer for [message] if it has a display duration,
+     * counted from now, the moment the message appears. Does nothing if the
+     * message is no longer the one on screen (it was closed before it appeared)
+     * or its timer has already started. Main thread only.
+     */
+    private void startAutoDismiss(IAMMessage message) {
+        if (message.displayDuration <= 0) {
+            return;
+        }
+        synchronized (displayLock) {
+            if (!isDisplaying || isAnimatingDismissal || currentMessage == null
+                    || !currentMessage.id.equals(message.id)
+                    || message.id.equals(autoDismissMessageId)) {
+                return;
+            }
+            PELog.v(PESubsystem.IAM, "displayMessageInternal: Message " + message.id
+                    + " appeared; auto-dismiss in " + message.displayDuration + " seconds");
+            cancelAutoDismiss();
+            final String timerMessageId = message.id;
+            autoDismissMessageId = timerMessageId;
+            autoDismissRunnable = () -> {
+                // Guard by message id as well as cancellation: only the
+                // message that scheduled this timer may be auto-dismissed.
+                synchronized (displayLock) {
+                    if (currentMessage == null || !currentMessage.id.equals(timerMessageId)) {
+                        return;
+                    }
+                }
+                dismissCurrentMessage();
+            };
+            autoDismissHandler.postDelayed(autoDismissRunnable, message.displayDuration * 1000L);
+        }
+    }
+
+    /**
+     * Cancels a pending auto-dismiss timer. Must be called whenever the current
+     * display session ends.
      */
     private void cancelAutoDismiss() {
-        if (autoDismissAnchor != null && autoDismissRunnable != null) {
-            autoDismissAnchor.removeCallbacks(autoDismissRunnable);
+        if (autoDismissRunnable != null) {
+            autoDismissHandler.removeCallbacks(autoDismissRunnable);
         }
-        autoDismissAnchor = null;
         autoDismissRunnable = null;
+        autoDismissMessageId = null;
     }
 
     private void cleanup() {
@@ -541,6 +597,7 @@ public class IAMDisplayManagerImpl implements IAMDisplayManager {
             currentActivity = null;
             isHandlingConfigChange = false;
             isDisplaying = false;
+            actionHandledForDisplay = false;
             currentDisplayRecordId = -1;
         }
     }
@@ -594,6 +651,7 @@ public class IAMDisplayManagerImpl implements IAMDisplayManager {
                         // Reset state
                         isDisplaying = false;
                         isAnimatingDismissal = false;
+                        actionHandledForDisplay = false;
 
                         // Store references before cleanup
                         final IAMMessage dismissedMessage = currentMessage;
@@ -607,7 +665,7 @@ public class IAMDisplayManagerImpl implements IAMDisplayManager {
 
                         // Notify completion listener if set
                         if (completionListener != null) {
-                            PELogger.debug("Notifying message completion listener for message: " +
+                            PELog.v(PESubsystem.IAM, "Notifying message completion listener for message: " +
                                     (dismissedMessage != null ? dismissedMessage.id : "unknown"));
                             completionListener.run();
                         }
@@ -625,11 +683,11 @@ public class IAMDisplayManagerImpl implements IAMDisplayManager {
     @Override
     public void handleAction(String actionId) {
         if (currentMessage == null || actionHandler == null) {
-            PELogger.debug("handleAction: Cannot handle action, currentMessage or actionHandler is null");
+            PELog.d(PESubsystem.IAM, "handleAction: Cannot handle action, currentMessage or actionHandler is null");
             return;
         }
 
-        PELogger.debug("handleAction: Handling action: " + actionId + " for message: " + currentMessage.id);
+        PELog.d(PESubsystem.IAM, "handleAction: Handling action: " + actionId + " for message: " + currentMessage.id);
         final String messageId = currentMessage.id;
 
         // Ensure we're on the UI thread
@@ -637,32 +695,57 @@ public class IAMDisplayManagerImpl implements IAMDisplayManager {
             handleActionInternal(actionId, messageId);
         } else {
             // Post to UI thread if needed
-            PELogger.debug("handleAction: Not on UI thread, posting to UI thread");
+            PELog.v(PESubsystem.IAM, "handleAction: Not on UI thread, posting to UI thread");
             if (currentActivity != null && currentActivity.get() != null) {
                 currentActivity.get().runOnUiThread(() -> {
-                    PELogger.debug("handleAction: Now on UI thread, handling action: " + actionId);
+                    PELog.v(PESubsystem.IAM, "handleAction: Now on UI thread, handling action: " + actionId);
                     handleActionInternal(actionId, messageId);
                 });
             } else {
-                PELogger.error("handleAction: Cannot post to UI thread, activity reference is null"
-                        + " (action " + actionId + " on message " + messageId + ")");
+                // The tap is lost: degraded, and nothing the host can fix.
+                PELog.wOnce(PESubsystem.IAM, "iam-action-dispatch-activity-gone",
+                        "An in-app message button tap was dropped: its activity is gone (action " + actionId
+                                + " on message " + messageId + ")", null);
             }
         }
     }
 
     private void handleActionInternal(String actionId, String messageId) {
+        // Checked here, on the main thread, not in handleAction: the JS bridge posts each
+        // tap, so a fast double tap can queue both before the first starts the dismissal.
+        synchronized (displayLock) {
+            // A tap posted for a message that has since closed must not run against
+            // whatever is on screen now (the next message may reuse the button id).
+            if (currentMessage == null || !currentMessage.id.equals(messageId)) {
+                PELog.d(PESubsystem.IAM, "handleActionInternal: Ignoring action " + actionId
+                        + ": message " + messageId + " is no longer displayed");
+                return;
+            }
+            // One action per display: a second tap, or a tap after the message started
+            // closing, would run the action again and report a second click (QA #62).
+            if (actionHandledForDisplay || isAnimatingDismissal) {
+                PELog.d(PESubsystem.IAM, "handleActionInternal: Ignoring action " + actionId
+                        + ": message " + messageId + " is already closing");
+                return;
+            }
+        }
         try {
             // Parse actions JSON
             JSONObject actionsJson = new JSONObject(currentMessage.actionsJson);
-            PELogger.debug("handleActionInternal: Action JSON parsed, checking for action: " + actionId);
+            PELog.v(PESubsystem.IAM, "handleActionInternal: Action JSON parsed, checking for action: " + actionId);
 
             if (actionsJson.has(actionId)) {
                 JSONObject actionJson = actionsJson.getJSONObject(actionId);
                 IAMAction action = IAMActionHandler.createActionFromJson(actionJson);
-                PELogger.debug(
+                PELog.v(PESubsystem.IAM, 
                         "handleActionInternal: Created action object: " + (action != null ? action.getType() : "null"));
 
                 if (action != null) {
+                    // Set before the action runs: every recognised action dismisses
+                    // below, so this tap is the display's only one. Unknown ids and
+                    // types (the other branches) leave the message up and do not set it.
+                    actionHandledForDisplay = true;
+
                     // Report the click on the tap itself ("sent per button tap"
                     // semantics), independent of whether the action handler
                     // succeeds — e.g. a custom action with no app listener is still
@@ -681,7 +764,7 @@ public class IAMDisplayManagerImpl implements IAMDisplayManager {
                             action.getType().wireValue);
 
                     boolean handled = actionHandler.handleAction(action, actionId);
-                    PELogger.debug("handleActionInternal: Action handled: " + handled);
+                    PELog.v(PESubsystem.IAM, "handleActionInternal: Action handled: " + handled);
 
                     // Every tap on a RECOGNISED button dismisses the message —
                     // including CUSTOM (the app has been notified; a tapped button
@@ -700,28 +783,29 @@ public class IAMDisplayManagerImpl implements IAMDisplayManager {
                     // handled by the surrounding branches and still leave the
                     // message up — those indicate authoring bugs, and closing on an
                     // unknown key would hide them.
-                    PELogger.debug("handleActionInternal: Auto-dismissing after action completion"
+                    PELog.d(PESubsystem.IAM, "handleActionInternal: Auto-dismissing after action completion"
                             + (handled ? "" : " (action was not executed)"));
                     dismissCurrentMessage();
                 }
             } else {
-                PELogger.debug("handleActionInternal: Action " + actionId + " not found in actions JSON");
+                PELog.d(PESubsystem.IAM, "handleActionInternal: Action " + actionId + " not found in actions JSON");
             }
         } catch (JSONException e) {
-            PELogger.error("handleActionInternal: Error parsing actions JSON for action " + actionId
-                    + " on message " + messageId, e);
+            // Server contract: the campaign's buttons do nothing.
+            PELog.wOnceInDebug(PESubsystem.IAM, "iam-actions-json", "Campaign " + messageId
+                    + " has unreadable button actions; the tapped button (" + actionId + ") did nothing", e);
         }
     }
 
     @Override
     public void pause() {
         isPaused = true;
-        PELogger.debug("IAM Display Manager paused");
+        PELog.v(PESubsystem.IAM, "IAM Display Manager paused");
 
         if (isDisplaying && !isHandlingConfigChange) {
             // Backgrounding ends the display. Guarded against a config change so a
             // rotation, which also pauses the activity, does not close the message.
-            PELogger.debug("Dismissing displayed message: app backgrounded");
+            PELog.d(PESubsystem.IAM, "Dismissing displayed message: app backgrounded");
             dismissCurrentMessage();
         }
     }
@@ -729,6 +813,6 @@ public class IAMDisplayManagerImpl implements IAMDisplayManager {
     @Override
     public void resume() {
         isPaused = false;
-        PELogger.debug("IAM Display Manager resumed");
+        PELog.v(PESubsystem.IAM, "IAM Display Manager resumed");
     }
 }

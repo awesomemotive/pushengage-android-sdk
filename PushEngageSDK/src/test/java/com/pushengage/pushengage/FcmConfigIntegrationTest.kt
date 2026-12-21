@@ -1,13 +1,18 @@
 package com.pushengage.pushengage
 
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import androidx.test.core.app.ApplicationProvider
+import com.google.android.gms.common.ConnectionResult
+import com.google.android.gms.common.GoogleApiAvailabilityLight
 import com.google.firebase.FirebaseApp
 import com.google.firebase.FirebaseOptions
 import com.google.firebase.installations.FirebaseInstallationsException
 import com.pushengage.pushengage.Callbacks.FcmConfigErrorListener
 import com.pushengage.pushengage.helper.PEConstants
 import com.pushengage.pushengage.helper.PEPrefs
+import com.pushengage.pushengage.logging.PELog
+import com.pushengage.pushengage.logging.PELogLevel
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
@@ -24,6 +29,7 @@ import org.mockito.kotlin.mock
 import org.mockito.kotlin.whenever
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLog
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
@@ -49,12 +55,12 @@ class FcmConfigIntegrationTest {
     private lateinit var server: MockWebServer
     private lateinit var prefs: PEPrefs
     private lateinit var firebaseAppStatic: MockedStatic<FirebaseApp>
-    private var originalContext: Any? = null
-    private var originalPrefs: Any? = null
-    private var originalListener: Any? = null
+    private var previousSingleton: Any? = null
 
     @Before
     fun setUp() {
+        // Retries go to a recorder, never to a real timer that could fire in a later test.
+        PushEngageTestSupport.installRecordingRetryScheduler()
         context = ApplicationProvider.getApplicationContext()
         context.getSharedPreferences("PushEngage", Context.MODE_PRIVATE).edit().clear().commit()
 
@@ -67,23 +73,28 @@ class FcmConfigIntegrationTest {
             backendCdnUrl = server.url("/").toString()
         }
 
-        originalContext = PushEngageTestSupport.getStaticField("context")
-        originalPrefs = PushEngageTestSupport.getStaticField("prefs")
-        originalListener = PushEngageTestSupport.getStaticField("fcmConfigErrorListener")
+        // A singleton of its own: see PushEngageTestSupport.installFreshSingleton.
+        previousSingleton = PushEngageTestSupport.installFreshSingleton()
         PushEngageTestSupport.setStaticField("context", context)
         PushEngageTestSupport.setStaticField("prefs", prefs)
-        PushEngageTestSupport.setStaticField("fcmConfigErrorListener", null)
+        PushEngage.setFcmConfigErrorListener(null)
+        // Fresh dedup per test, so one test's error is neither suppressed in the next nor
+        // replayed to the next test's listener.
+        PELog.resetForTest()
 
         firebaseAppStatic = Mockito.mockStatic(FirebaseApp::class.java)
     }
 
     @After
     fun tearDown() {
+        // First, before the server goes: late callbacks keep this test's singleton, now on
+        // throwaway prefs (see PushEngageTestSupport.installFreshSingleton).
+        PushEngageTestSupport.retireSingleton(context, previousSingleton)
         firebaseAppStatic.close()
         server.shutdown()
-        PushEngageTestSupport.setStaticField("context", originalContext)
-        PushEngageTestSupport.setStaticField("prefs", originalPrefs)
-        PushEngageTestSupport.setStaticField("fcmConfigErrorListener", originalListener)
+        PushEngageTestSupport.restoreRetryScheduler()
+        PushEngage.setFcmConfigErrorListener(null)
+        PELog.resetForTest()
     }
 
     private fun stubFirebaseOptions(senderId: String?, projectId: String?) {
@@ -235,8 +246,8 @@ class FcmConfigIntegrationTest {
 
         assertEquals(true, isMismatch)
         assertEquals(PEErrorCodes.FCM_SENDER_ID_MISMATCH, capturedCode)
-        assertTrue("Message should mention sender ID",
-                capturedMessage!!.contains("sender", ignoreCase = true))
+        assertTrue(capturedMessage, capturedMessage!!.startsWith(
+                "[PE-5001] FCM Sender ID mismatch: google-services.json has \"111\" but the PushEngage dashboard has \"999\"."))
     }
 
     @Test
@@ -253,8 +264,8 @@ class FcmConfigIntegrationTest {
 
         assertEquals(true, isMismatch)
         assertEquals(PEErrorCodes.FCM_PROJECT_ID_MISMATCH, capturedCode)
-        assertTrue("Message should mention project ID",
-                capturedMessage!!.contains("project", ignoreCase = true))
+        assertTrue(capturedMessage, capturedMessage!!.startsWith(
+                "[PE-5002] FCM project mismatch: google-services.json is for project \"my-project\" but the service-account JSON uploaded to PushEngage is for project \"wrong-project\"."))
     }
 
     @Test
@@ -273,10 +284,8 @@ class FcmConfigIntegrationTest {
         // Distinct code so host apps can react differently to "both differ" vs
         // a single-field mismatch (e.g., escalate severity in a debug banner).
         assertEquals(PEErrorCodes.FCM_CONFIG_BOTH_MISMATCH, capturedCode)
-        assertTrue("Message should mention sender_id",
-                capturedMessage!!.contains("sender_id", ignoreCase = true))
-        assertTrue("Message should mention project_id",
-                capturedMessage!!.contains("project_id", ignoreCase = true))
+        assertTrue(capturedMessage, capturedMessage!!.startsWith(
+                "[PE-5004] FCM configuration mismatch: google-services.json has sender \"111\" / project \"my-project\" but the PushEngage dashboard has sender \"999\" / project \"wrong-project\"."))
     }
 
     @Test
@@ -345,8 +354,102 @@ class FcmConfigIntegrationTest {
         assertEquals("Network errors must not be classified as config invalid", false, fired)
     }
 
+    private fun withPlayServicesStatus(status: Int, block: () -> Unit) {
+        val availability = mock<GoogleApiAvailabilityLight>()
+        whenever(availability.isGooglePlayServicesAvailable(Mockito.any(Context::class.java))).thenReturn(status)
+        Mockito.mockStatic(GoogleApiAvailabilityLight::class.java).use { static ->
+            static.`when`<GoogleApiAvailabilityLight> { GoogleApiAvailabilityLight.getInstance() }
+                .thenReturn(availability)
+            block()
+        }
+    }
+
+    @Test
+    fun handleFirebaseTokenFailure_withoutPlayServices_reportsPE3003_inADebuggableApp() {
+        context.applicationInfo.flags = context.applicationInfo.flags or ApplicationInfo.FLAG_DEBUGGABLE
+        PELog.init(context)
+        ShadowLog.clear()
+        val codes = mutableListOf<Int>()
+        PushEngage.setFcmConfigErrorListener(FcmConfigErrorListener { code, _ -> codes.add(code) })
+
+        withPlayServicesStatus(ConnectionResult.SERVICE_MISSING) {
+            invokeHandleFirebaseTokenFailure(IOException("SERVICE_NOT_AVAILABLE"))
+        }
+
+        assertEquals(listOf(PEErrorCodes.PLAY_SERVICES_UNAVAILABLE), codes)
+        val logs = ShadowLog.getLogs().filter { it.tag == PELog.TAG }
+        assertEquals(1, logs.count { it.msg.startsWith("[PE-3003]") })
+        // The generic failure line still follows, with the exception.
+        assertTrue(logs.any { it.msg.startsWith("[FCM] Firebase token retrieval failed") })
+    }
+
+    @Test
+    fun handleFirebaseTokenFailure_withPlayServices_reportsNoPE3003() {
+        context.applicationInfo.flags = context.applicationInfo.flags or ApplicationInfo.FLAG_DEBUGGABLE
+        PELog.init(context)
+        ShadowLog.clear()
+        withPlayServicesStatus(ConnectionResult.SUCCESS) {
+            invokeHandleFirebaseTokenFailure(IOException("network unreachable"))
+        }
+        assertTrue(ShadowLog.getLogs().none { it.tag == PELog.TAG && it.msg.startsWith("[PE-3003]") })
+    }
+
+    @Test
+    fun handleFirebaseTokenFailure_badConfig_doesNotAlsoCheckPlayServices() {
+        context.applicationInfo.flags = context.applicationInfo.flags or ApplicationInfo.FLAG_DEBUGGABLE
+        PELog.init(context)
+        ShadowLog.clear()
+        withPlayServicesStatus(ConnectionResult.SERVICE_MISSING) {
+            invokeHandleFirebaseTokenFailure(
+                FirebaseInstallationsException("bad", FirebaseInstallationsException.Status.BAD_CONFIG))
+        }
+        val logs = ShadowLog.getLogs().filter { it.tag == PELog.TAG }
+        assertEquals(1, logs.count { it.msg.startsWith("[PE-5003]") })
+        assertTrue(logs.none { it.msg.startsWith("[PE-3003]") })
+    }
+
     @Test
     fun handleFirebaseTokenFailure_nullException_doesNotCrash() {
         invokeHandleFirebaseTokenFailure(null)
+    }
+
+    // ---- The setup checklist prints when no FCM token arrives ----
+
+    private fun setupReports() =
+        ShadowLog.getLogs().filter { it.tag == PELog.TAG && it.msg.startsWith("[INIT] Setup check") }
+
+    private fun setupReport(): String {
+        assertEquals(1, setupReports().size)
+        return setupReportText(ShadowLog.getLogs().filter { it.tag == PELog.TAG }.map { it.msg })
+    }
+
+    /** The report as printed: logcat gets one entry per row, so rejoin the header with its rows. */
+    private fun setupReportText(msgs: List<String>): String {
+        val start = msgs.indexOfFirst { it.startsWith("[INIT] Setup check") }
+        check(start >= 0) { "no setup report in $msgs" }
+        return (listOf(msgs[start]) + msgs.drop(start + 1).takeWhile { it.startsWith("  ") }).joinToString("\n")
+    }
+
+    @Test
+    fun handleFirebaseTokenFailure_badConfig_printsTheSetupReport_afterPE5003() {
+        PELog.setLevel(PELogLevel.DEBUG)
+        invokeHandleFirebaseTokenFailure(
+            FirebaseInstallationsException("bad", FirebaseInstallationsException.Status.BAD_CONFIG))
+        val report = setupReport()
+        assertTrue(report, report.contains("✘ FCM token"))
+        assertTrue(report, report.contains("• Sync — not attempted: no FCM token (Firebase rejected the configuration)"))
+        val logs = ShadowLog.getLogs().filter { it.tag == PELog.TAG }.map { it.msg }
+        assertTrue(logs.toString(), logs.indexOfFirst { it.startsWith("[PE-5003]") } <
+            logs.indexOfFirst { it.startsWith("[INIT] Setup check") })
+    }
+
+    @Test
+    fun handleFirebaseTokenFailure_otherFailure_printsTheSetupReport() {
+        PELog.setLevel(PELogLevel.DEBUG)
+        withPlayServicesStatus(ConnectionResult.SUCCESS) {
+            invokeHandleFirebaseTokenFailure(IOException("SERVICE_NOT_AVAILABLE"))
+        }
+        val report = setupReport()
+        assertTrue(report, report.contains("• Sync — not attempted: no FCM token"))
     }
 }

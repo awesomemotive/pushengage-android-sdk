@@ -1,6 +1,7 @@
 package com.pushengage.pushengage.model.response;
 
 import com.google.gson.annotations.Expose;
+import com.google.gson.annotations.JsonAdapter;
 import com.google.gson.annotations.SerializedName;
 
 public class NetworkResponse {
@@ -10,6 +11,8 @@ public class NetworkResponse {
     private Long errorCode;
     @SerializedName("data")
     @Expose
+    // Bounded, non-recursive parse: deeply nested server data must not overflow the stack.
+    @JsonAdapter(PEBoundedJsonAdapter.class)
     private Object data;
     @SerializedName("error_message")
     @Expose

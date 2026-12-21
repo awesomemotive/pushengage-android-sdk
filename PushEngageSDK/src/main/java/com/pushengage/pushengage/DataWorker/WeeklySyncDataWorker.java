@@ -12,10 +12,15 @@ import androidx.work.WorkerParameters;
 
 import com.pushengage.pushengage.PushEngage;
 import com.pushengage.pushengage.RestClient.RestClient;
+import com.pushengage.pushengage.helper.PEAppId;
 import com.pushengage.pushengage.helper.PEConstants;
-import com.pushengage.pushengage.helper.PELogger;
+import com.pushengage.pushengage.helper.PEHttpError;
 import com.pushengage.pushengage.helper.PEPrefs;
+import com.pushengage.pushengage.helper.PESyncResponse;
 import com.pushengage.pushengage.helper.PEUtilities;
+import com.pushengage.pushengage.logging.PEError;
+import com.pushengage.pushengage.logging.PELog;
+import com.pushengage.pushengage.logging.PESubsystem;
 import com.pushengage.pushengage.model.request.UpdateSubscriberRequest;
 import com.pushengage.pushengage.model.response.AndroidSyncResponse;
 import com.pushengage.pushengage.model.response.NetworkResponse;
@@ -38,9 +43,14 @@ public class WeeklySyncDataWorker extends Worker {
     @NonNull
     @Override
     public Result doWork() {
+        // A worker can run in a process where Builder.build() has not run.
+        PELog.init(getApplicationContext());
         try {
             callAndroidSync();
         } catch (Throwable e) {
+            // A worker failure must not stay silent: once per process, then DEBUG.
+            PELog.wOnce(PESubsystem.WORKER, "weekly-sync-worker",
+                    "Weekly sync failed; the next launch or next week's run syncs again", e);
             return Result.failure();
         }
         return Result.success();
@@ -63,9 +73,27 @@ public class WeeklySyncDataWorker extends Worker {
                 // WorkManager persists this worker across upgrades with KEEP policy, so a
                 // misconfigured install keeps firing weekly. Short-circuit to stop the flood
                 // and surface the cause in logcat instead of swallowing the 400 silently.
-                PELogger.error(
-                        "App ID is not configured. Call PushEngage.Builder().setAppId(\"YOUR_APP_ID\") during app startup. Weekly sync skipped.",
-                        null);
+                String placeholder = PEAppId.placeholderRejectedByBuild(siteKey);
+                if (placeholder != null) {
+                    // build() in this process rejected a placeholder (PE-1002) and stored
+                    // nothing; "missing" would contradict it.
+                    PELog.d(PESubsystem.WORKER, "Weekly sync skipped: build() rejected the placeholder App ID \""
+                            + placeholder + "\" (PE-1002); no App ID is stored.");
+                    return;
+                }
+                PELog.integrationError(PEError.APP_ID_MISSING);
+                return;
+            }
+            if (PEAppId.isPlaceholder(siteKey)) {
+                // Builder.build() never stores a placeholder, but an older SDK version did.
+                PELog.integrationError(PEError.APP_ID_PLACEHOLDER, siteKey.trim());
+                return;
+            }
+            if (PEAppId.isRejectedBySync(siteKey)) {
+                // Same rule as PushEngage.callAndroidSync: already reported for this App ID in
+                // this launch, and the same request gets the same answer.
+                PELog.d(PESubsystem.WORKER, "Weekly sync skipped: the server rejected App ID \""
+                        + siteKey.trim() + "\" earlier in this launch.");
                 return;
             }
             Call<AndroidSyncResponse> addRecordsResponseCall = RestClient.getBackendCdnClient(getApplicationContext())
@@ -75,22 +103,15 @@ public class WeeklySyncDataWorker extends Worker {
                 public void onResponse(@NonNull Call<AndroidSyncResponse> call,
                         @NonNull Response<AndroidSyncResponse> response) {
                     if (response.isSuccessful()) {
-                        AndroidSyncResponse androidSyncResponse = response.body();
-                        if (androidSyncResponse.getData().getSiteStatus().equalsIgnoreCase(PEConstants.ACTIVE)) {
-                            prefs.setBackendUrl(androidSyncResponse.getData().getApi().getBackend());
-                            prefs.setBackendCdnUrl(androidSyncResponse.getData().getApi().getBackendCdn());
-                            prefs.setAnalyticsUrl(androidSyncResponse.getData().getApi().getAnalytics());
-                            prefs.setTriggerUrl(androidSyncResponse.getData().getApi().getTrigger());
-                            prefs.setOptinUrl(androidSyncResponse.getData().getApi().getOptin());
-                            prefs.setLoggerUrl(androidSyncResponse.getData().getApi().getLog());
-                            prefs.setSiteId(androidSyncResponse.getData().getSiteId());
-                            prefs.setProjectId(androidSyncResponse.getData().getFirebaseSenderId());
-                            prefs.setFirebaseProjectId(androidSyncResponse.getData().getFirebaseProjectId());
-                            prefs.setDeleteOnNotificationDisable(
-                                    androidSyncResponse.getData().getDeleteOnNotificationDisable());
-                            prefs.setSiteStatus(androidSyncResponse.getData().getSiteStatus());
-                            prefs.setGeoFetch(androidSyncResponse.getData().getGeoLocationEnabled());
-                            prefs.setEu(androidSyncResponse.getData().getIsEu());
+                        // Runs on the host's main thread, after doWork()'s try/catch has
+                        // returned: an empty or incomplete body must not be dereferenced.
+                        AndroidSyncResponse.Data syncData = PESyncResponse.usableData(response.body());
+                        if (syncData == null) {
+                            PELog.w(PESubsystem.WORKER, "Weekly sync response was empty or incomplete; skipped.");
+                            return;
+                        }
+                        if (syncData.getSiteStatus().equalsIgnoreCase(PEConstants.ACTIVE)) {
+                            PESyncResponse.applyActiveSite(syncData, prefs);
 
                             // Catches dashboard drift between subscribes — a sender_id or
                             // project_id rotated incorrectly on the dashboard after initial
@@ -100,8 +121,8 @@ public class WeeklySyncDataWorker extends Worker {
                             // callUpdateSubscriberHash() below because the subscriber row
                             // already exists — only metadata refresh, no row creation.
                             PushEngage.runConfigValidation(
-                                    androidSyncResponse.getData().getFirebaseSenderId(),
-                                    androidSyncResponse.getData().getFirebaseProjectId());
+                                    syncData.getFirebaseSenderId(),
+                                    syncData.getFirebaseProjectId());
 
                             NotificationManagerCompat notificationManagerCompat = NotificationManagerCompat
                                     .from(getApplicationContext());
@@ -113,15 +134,25 @@ public class WeeklySyncDataWorker extends Worker {
                             }
                         } else {
                             prefs.setIsSubscriberDeleted(true);
+                            PELog.integrationErrorKeyed(PEError.SITE_INACTIVE, siteKey, siteKey,
+                                    syncData.getSiteStatus());
                         }
+                    } else if (PEHttpError.isConfigurationError(response)) {
+                        // Same rule as PushEngage.callAndroidSync: a 4xx from the API cannot
+                        // succeed on retry. Report it once per App ID per process, and keep
+                        // this launch from sending the same sync again.
+                        PEHttpError.reportSyncRejection(siteKey, response);
                     } else {
-                        // Log.d(TAG, "API Failure");
+                        // A 5xx, a transient 4xx (408, 429, ...) or a non-API response (an error
+                        // page from a CDN, WAF, captive portal or proxy): operational. The worker does not
+                        // retry; the next launch or week syncs again.
+                        PELog.d(PESubsystem.WORKER, "Weekly sync failed with " + PEHttpError.describe(response) + ".");
                     }
                 }
 
                 @Override
                 public void onFailure(@NonNull Call<AndroidSyncResponse> call, @NonNull Throwable t) {
-                    // Log.d(TAG, "API Failure");
+                    PELog.d(PESubsystem.WORKER, "Weekly sync network failure", t);
                 }
             });
         }

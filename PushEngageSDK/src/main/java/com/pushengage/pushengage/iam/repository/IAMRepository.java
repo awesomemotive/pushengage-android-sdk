@@ -6,11 +6,12 @@ import android.content.Context;
 
 import com.google.gson.Gson;
 import com.pushengage.pushengage.Database.PERoomDatabase;
-import com.pushengage.pushengage.helper.PELogger;
 import com.pushengage.pushengage.iam.model.IAMDisplayRecord;
 import com.pushengage.pushengage.iam.model.IAMMessage;
 import com.pushengage.pushengage.iam.model.IAMMessageResponse;
 import com.pushengage.pushengage.iam.model.IAMAnalyticsEvent;
+import com.pushengage.pushengage.logging.PELog;
+import com.pushengage.pushengage.logging.PESubsystem;
 
 import java.util.ArrayList;
 import java.util.Date;
@@ -94,8 +95,9 @@ public class IAMRepository {
                 if (!entities.isEmpty()) {
                     iamDao.upsertMessages(entities);
                 }
-            } catch (Exception e) {
-                PELogger.error("Error saving IAM messages: " + e.getMessage(), e);
+            } catch (Throwable e) {
+                PELog.wOnce(PESubsystem.IAM, "iam-db-campaigns",
+                        "Could not store in-app message campaigns; they are fetched again on the next sync", e);
             }
         });
     }
@@ -133,15 +135,17 @@ public class IAMRepository {
                 // Reported as a failure, so the version pointer is not advanced and
                 // the next sync fetches again instead of assuming it is up to date.
                 if (idsToKeep.isEmpty() && responses != null && !responses.isEmpty()) {
-                    PELogger.error("IAM full-replace skipped: all " + responses.size()
-                            + " campaigns in the response were unusable");
+                    PELog.wOnceInDebug(PESubsystem.IAM, "iam-campaigns-all-unusable",
+                            "In-app message sync ignored: all " + responses.size()
+                            + " campaigns in the response were unusable; the stored campaigns are kept", null);
                 } else {
                     iamDao.replaceMessages(idsToKeep, entities);
-                    PELogger.debug("Full-replace complete: kept/updated " + idsToKeep.size() + " campaigns");
+                    PELog.d(PESubsystem.IAM, "Full-replace complete: kept/updated " + idsToKeep.size() + " campaigns");
                     success = true;
                 }
-            } catch (Exception e) {
-                PELogger.error("Error replacing IAM messages: " + e.getMessage(), e);
+            } catch (Throwable e) {
+                PELog.wOnce(PESubsystem.IAM, "iam-db-campaigns",
+                        "Could not store in-app message campaigns; they are fetched again on the next sync", e);
             } finally {
                 if (onComplete != null) {
                     onComplete.onWriteComplete(success);
@@ -162,6 +166,22 @@ public class IAMRepository {
      * then matches no rows at all and removes nothing, and it fails the primary
      * key on insert, taking every other new campaign in the same batch with it.
      */
+    /**
+     * Largest stored campaign row accepted, in UTF-8 bytes across the text columns. Kept at
+     * half of Android's ~2 MB CursorWindow so a row always reads back, with headroom for the
+     * other columns. A real campaign is a few KB.
+     */
+    static final int MAX_ROW_BYTES = 1_000_000;
+
+    static int rowSizeBytes(IAMMessage m) {
+        return utf8Len(m.htmlContent) + utf8Len(m.actionsJson) + utf8Len(m.audienceJson)
+                + utf8Len(m.frequencyJson) + utf8Len(m.triggerJson);
+    }
+
+    private static int utf8Len(String s) {
+        return s == null ? 0 : s.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+    }
+
     private List<IAMMessage> toEntitiesDroppingInvalid(List<IAMMessageResponse> responses,
                                                        List<String> idsToKeep) {
         List<IAMMessage> entities = new ArrayList<>();
@@ -170,11 +190,37 @@ public class IAMRepository {
         }
         for (IAMMessageResponse response : responses) {
             if (response == null || response.id == null || response.id.isEmpty()) {
-                PELogger.error("IAM: dropping a campaign with no id from the response");
+                PELog.wOnceInDebug(PESubsystem.IAM, "iam-campaign-no-id",
+                        "Dropped an in-app message campaign with no id from the sync response", null);
                 continue;
             }
-            idsToKeep.add(response.id);
-            entities.add(convertResponseToEntity(response));
+            // Convert first, and add the id only on success. convertResponseToEntity calls
+            // gson.toJson on raw fields (audience/frequency/trigger); a deeply nested one
+            // recurses until StackOverflowError (an Error, not an Exception). Catch Throwable
+            // so a single pathological campaign is dropped (fails closed) instead of taking
+            // the whole batch down or escaping to the uncaught handler and crashing the host.
+            try {
+                IAMMessage entity = convertResponseToEntity(response);
+                // One oversized row breaks reading ALL campaigns: Android reads a database row
+                // through a ~2 MB CursorWindow, and a row over that makes every query that
+                // touches it throw, switching off in-app messages for every user until the
+                // server drops it. Drop just this campaign (fails closed) instead of storing it.
+                if (rowSizeBytes(entity) > MAX_ROW_BYTES) {
+                    PELog.wOnceInDebug(PESubsystem.IAM, "iam-campaign-oversize", "Dropped in-app message campaign "
+                            + response.id + ": stored size " + rowSizeBytes(entity) + " bytes exceeds "
+                            + MAX_ROW_BYTES + "; reduce the campaign's HTML or inline-image size", null);
+                    continue;
+                }
+                idsToKeep.add(response.id);
+                entities.add(entity);
+            } catch (Throwable t) {
+                // A StackOverflowError's trace is thousands of identical frames: name it only.
+                boolean overflow = t instanceof StackOverflowError;
+                PELog.wOnceInDebug(PESubsystem.IAM, "iam-campaign-parse",
+                        "Dropped in-app message campaign " + response.id + ": it could not be read"
+                                + (overflow ? " (" + t.getClass().getName() + ")" : ""),
+                        overflow ? null : t);
+            }
         }
         return entities;
     }
@@ -189,7 +235,8 @@ public class IAMRepository {
         try {
             return iamDao.getMessageById(messageId);
         } catch (Exception e) {
-            PELogger.error("Error getting IAM message: " + e.getMessage(), e);
+            PELog.wOnce(PESubsystem.IAM, "iam-db-campaigns",
+                    "Could not read stored in-app messages; none are shown", e);
             return null;
         }
     }
@@ -203,7 +250,8 @@ public class IAMRepository {
         try {
             return iamDao.getAllActiveMessages();
         } catch (Exception e) {
-            PELogger.error("Error getting active IAM messages: " + e.getMessage(), e);
+            PELog.wOnce(PESubsystem.IAM, "iam-db-campaigns",
+                    "Could not read stored in-app messages; none are shown", e);
             return java.util.Collections.emptyList();
         }
     }
@@ -218,7 +266,8 @@ public class IAMRepository {
         try {
             return iamDao.getMessagesByTriggerEvent(escapeLikePattern(triggerEvent));
         } catch (Exception e) {
-            PELogger.error("Error getting IAM messages by trigger: " + e.getMessage(), e);
+            PELog.wOnce(PESubsystem.IAM, "iam-db-campaigns",
+                    "Could not read stored in-app messages; none are shown", e);
             return java.util.Collections.emptyList();
         }
     }
@@ -251,7 +300,8 @@ public class IAMRepository {
             Date currentDate = new Date();
             return iamDao.getValidMessages(currentDate.getTime());
         } catch (Exception e) {
-            PELogger.error("Error getting valid IAM messages: " + e.getMessage(), e);
+            PELog.wOnce(PESubsystem.IAM, "iam-db-campaigns",
+                    "Could not read stored in-app messages; none are shown", e);
             return java.util.Collections.emptyList();
         }
     }
@@ -267,7 +317,8 @@ public class IAMRepository {
             IAMDisplayRecord record = new IAMDisplayRecord(0, messageId);
             return iamDao.insertDisplayRecord(record);
         } catch (Exception e) {
-            PELogger.error("Error recording IAM message display: " + e.getMessage(), e);
+            PELog.wOnce(PESubsystem.IAM, "iam-db-display-history",
+                    "Could not read or record in-app message display history; frequency caps may not apply", e);
             return -1;
         }
     }
@@ -282,7 +333,8 @@ public class IAMRepository {
         try {
             return iamDao.getDisplayCountForMessage(messageId);
         } catch (Exception e) {
-            PELogger.error("Error getting IAM message display count: " + e.getMessage(), e);
+            PELog.wOnce(PESubsystem.IAM, "iam-db-display-history",
+                    "Could not read or record in-app message display history; frequency caps may not apply", e);
             return 0;
         }
     }
@@ -297,7 +349,8 @@ public class IAMRepository {
         try {
             return iamDao.getLastDisplayTimestamp(messageId);
         } catch (Exception e) {
-            PELogger.error("Error getting IAM last display timestamp: " + e.getMessage(), e);
+            PELog.wOnce(PESubsystem.IAM, "iam-db-display-history",
+                    "Could not read or record in-app message display history; frequency caps may not apply", e);
             return 0;
         }
     }
@@ -311,7 +364,7 @@ public class IAMRepository {
         try {
             return iamDao.getUnsyncedDisplayRecords();
         } catch (Exception e) {
-            PELogger.error("Error getting unsynced IAM display records: " + e.getMessage(), e);
+            PELog.d(PESubsystem.IAM, "Could not read unreported IAM display records", e);
             return java.util.Collections.emptyList();
         }
     }
@@ -327,9 +380,9 @@ public class IAMRepository {
                 List<Long> recordIds = new ArrayList<>();
                 recordIds.add(recordId);
                 iamDao.markDisplayRecordsAsSynced(recordIds);
-                PELogger.debug("Display record marked as reported: " + recordId);
+                PELog.v(PESubsystem.IAM, "Display record marked as reported: " + recordId);
             } catch (Exception e) {
-                PELogger.error("Error marking display record as reported: " + e.getMessage(), e);
+                PELog.d(PESubsystem.IAM, "Could not mark an IAM display record as reported", e);
             }
         });
     }
@@ -343,7 +396,7 @@ public class IAMRepository {
         try {
             return iamDao.getUnsyncedDisplayRecords();
         } catch (Exception e) {
-            PELogger.error("Error getting unreported IAM display records: " + e.getMessage(), e);
+            PELog.d(PESubsystem.IAM, "Could not read unreported IAM display records", e);
             return java.util.Collections.emptyList();
         }
     }
@@ -367,7 +420,7 @@ public class IAMRepository {
             try {
                 iamDao.deleteSyncedAnalyticsEvents();
             } catch (Exception e) {
-                PELogger.error("Error pruning synced IAM analytics events: " + e.getMessage(), e);
+                PELog.d(PESubsystem.IAM, "Could not prune synced IAM analytics events", e);
             }
         });
     }
@@ -396,7 +449,7 @@ public class IAMRepository {
 
             return iamDao.insertAnalyticsEvent(event);
         } catch (Exception e) {
-            PELogger.error("Error recording analytics event: " + e.getMessage(), e);
+            PELog.d(PESubsystem.IAM, "Could not record an IAM analytics event", e);
             return -1;
         }
     }
@@ -411,7 +464,7 @@ public class IAMRepository {
         try {
             return iamDao.getUnsyncedAnalyticsEvents(limit);
         } catch (Exception e) {
-            PELogger.error("Error getting unsynced analytics events: " + e.getMessage(), e);
+            PELog.d(PESubsystem.IAM, "Could not read unsynced IAM analytics events", e);
             return java.util.Collections.emptyList();
         }
     }
@@ -426,7 +479,7 @@ public class IAMRepository {
             try {
                 iamDao.markAnalyticsEventsAsSynced(eventIds);
             } catch (Exception e) {
-                PELogger.error("Error marking analytics events as synced: " + e.getMessage(), e);
+                PELog.d(PESubsystem.IAM, "Could not mark IAM analytics events as synced", e);
             }
         });
     }
@@ -444,12 +497,12 @@ public class IAMRepository {
                 iamDao.incrementUploadAttempts(eventId);
                 int dropped = iamDao.deleteEventsPastUploadBudget(maxAttempts);
                 if (dropped > 0) {
-                    PELogger.error("Dropped " + dropped + " IAM analytics event(s) after "
+                    PELog.d(PESubsystem.IAM, "Dropped " + dropped + " IAM analytics event(s) after "
                             + maxAttempts + " failed uploads — they were blocking every "
                             + "event queued behind them");
                 }
             } catch (Exception e) {
-                PELogger.error("Error charging a failed analytics upload: " + e.getMessage(), e);
+                PELog.d(PESubsystem.IAM, "Could not count a failed IAM analytics upload", e);
             }
         });
     }
@@ -518,7 +571,7 @@ public class IAMRepository {
             summary.append("===========================================");
             return summary.toString();
         } catch (Exception e) {
-            PELogger.error("Error generating IAM database summary: " + e.getMessage(), e);
+            PELog.d(PESubsystem.IAM, "Could not build the IAM database summary", e);
             return "Error generating IAM database summary: " + e.getMessage();
         }
     }

@@ -1,20 +1,22 @@
 package com.pushengage.pushengage.iam.queue
 
-import com.pushengage.pushengage.helper.PELogger
 import com.pushengage.pushengage.iam.model.IAMMessage
 import com.pushengage.pushengage.iam.model.IAMPosition
+import com.pushengage.pushengage.logging.PELog
+import com.pushengage.pushengage.logging.PELogLevel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
+import org.junit.After
 import org.junit.Before
 import org.junit.Test
 
 /**
  * JVM unit tests for [IAMQueueManager]: priority ordering, dedup, one-at-a-time
  * delivery, pause/resume, and listener semantics. No Android dependencies —
- * [PELogger] is kept disabled so android.util.Log is never touched.
+ * [PELog] routes lines to a no-op handler so android.util.Log is never touched.
  */
 class IAMQueueManagerTest {
 
@@ -23,11 +25,17 @@ class IAMQueueManagerTest {
 
     @Before
     fun setUp() {
-        // Other test classes in the same JVM may leave SDK logging enabled;
-        // disable it so PELogger never calls the unmocked android.util.Log.
-        PELogger.enableLogging(false)
+        // VERBOSE, not NONE, so every log lambda still runs; lines go to a no-op host
+        // handler instead of logcat (android.util.Log is not mocked in a plain JVM test).
+        PELog.setLevel(PELogLevel.VERBOSE)
+        PELog.setHandler { _, _, _, _ -> }
         queueManager = IAMQueueManager()
         listener = RecordingListener()
+    }
+
+    @After
+    fun tearDown() {
+        PELog.resetForTest()
     }
 
     // ---- basic delivery ----

@@ -114,6 +114,67 @@ class PushEngageNetworkPathsTest {
         assertFalse("prefs.isManuallyUnsubscribed must be reverted on failure", prefs.isManuallyUnsubscribed)
     }
 
+    @Test
+    fun unsubscribe_subscriberAlreadyDeletedOnTheServer_404_succeedsAndStaysUnsubscribed() {
+        // PR review finding: the 404 used to revert the flag and fail, leaving the user locally
+        // subscribed with a dead hash for the next BASE 404 to re-register as active.
+        server.enqueue(MockResponse().setResponseCode(404)
+            .setHeader("Content-Type", "application/json")
+            .setBody("""{"error_code":1002,"data":{},"error_message":"subscriber not found"}"""))
+
+        val cb = LatchCallback()
+        PushEngage.unsubscribe(cb)
+
+        assertTrue(cb.await())
+        assertTrue("Expected onSuccess", cb.successInvoked)
+        assertEquals(true, cb.successObject)
+        assertTrue("stays manually unsubscribed", prefs.isManuallyUnsubscribed)
+        assertTrue(server.takeRequest(2, TimeUnit.SECONDS)!!.path!!.endsWith("subscriber/updatesubscriberstatus"))
+        assertNull("no re-registration: nothing else is sent", server.takeRequest(500, TimeUnit.MILLISECONDS))
+    }
+
+    @Test
+    fun unsubscribe_404ErrorPageFromAProxy_failsAndStaysSubscribed() {
+        // Review finding: a 404 that is not the API's JSON never reached the server, so the
+        // subscriber still exists; reporting success left notifications arriving after an
+        // "unsubscribe" with nothing to retry it.
+        server.enqueue(MockResponse().setResponseCode(404)
+            .setHeader("Content-Type", "text/html; charset=UTF-8")
+            .setBody("<html><body>404 Not Found</body></html>"))
+
+        val cb = LatchCallback()
+        PushEngage.unsubscribe(cb)
+
+        assertTrue(cb.await())
+        assertTrue("Expected onFailure", cb.failureInvoked)
+        assertEquals(404, cb.failureCode)
+        assertFalse("reverted: the user is still subscribed", prefs.isManuallyUnsubscribed)
+    }
+
+    @Test
+    fun subscribe_afterUnsubscribingADeletedSubscriber_registersAFreshSubscriber() {
+        val notFound = MockResponse().setResponseCode(404)
+            .setHeader("Content-Type", "application/json")
+            .setBody("""{"error_code":1002,"data":{},"error_message":"subscriber not found"}""")
+        server.enqueue(notFound)
+        val unsub = LatchCallback()
+        PushEngage.unsubscribe(unsub)
+        assertTrue(unsub.await())
+        server.takeRequest(2, TimeUnit.SECONDS)
+
+        prefs.deviceToken = "fcm_token"
+        server.enqueue(notFound) // the dead hash is still unknown to the server
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"data":{"subscriber_hash":"new_hash"}}"""))
+        val sub = LatchCallback()
+        PushEngage.subscribe(null, sub)
+
+        assertTrue(sub.await())
+        assertTrue(sub.successInvoked)
+        assertTrue(server.takeRequest(2, TimeUnit.SECONDS)!!.path!!.endsWith("subscriber/updatesubscriberstatus"))
+        assertTrue("a fresh subscriber is registered", server.takeRequest(5, TimeUnit.SECONDS)!!.path!!.contains("subscriber/add"))
+        assertFalse("no longer manually unsubscribed", prefs.isManuallyUnsubscribed)
+    }
+
     // ---- addSegment ----
 
     @Test

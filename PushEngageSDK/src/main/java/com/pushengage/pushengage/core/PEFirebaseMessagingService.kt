@@ -1,7 +1,6 @@
 package com.pushengage.pushengage.core
 
 import android.app.NotificationManager
-import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import com.google.firebase.messaging.FirebaseMessagingService
@@ -10,9 +9,11 @@ import com.google.gson.Gson
 import com.pushengage.pushengage.Database.DaoInterface
 import com.pushengage.pushengage.Database.PERoomDatabase
 import com.pushengage.pushengage.RestClient.RestClient
+import com.pushengage.pushengage.helper.PEAppId
 import com.pushengage.pushengage.helper.PEConstants
-import com.pushengage.pushengage.helper.PELogger
 import com.pushengage.pushengage.helper.PEPrefs
+import com.pushengage.pushengage.logging.PELog
+import com.pushengage.pushengage.logging.PESubsystem
 import com.pushengage.pushengage.model.payload.FCMPayloadModel
 import com.pushengage.pushengage.model.request.FetchRequest
 import com.pushengage.pushengage.model.request.UpgradeSubscriberRequest
@@ -30,13 +31,19 @@ internal class PEFirebaseMessagingService : FirebaseMessagingService() {
     private var peRoomDatabase: PERoomDatabase? = null
     private var daoInterface: DaoInterface? = null
 
+    override fun onCreate() {
+        super.onCreate()
+        // A push can start a cold process in which Builder.build() has not run yet.
+        PELog.init(applicationContext)
+    }
+
     override fun onMessageReceived(message: RemoteMessage) {
-        PELogger.debug("From: " + message.from)
+        PELog.v(PESubsystem.NOTIFICATION) { "From: " + message.from }
         initializeDependencies()
         setPayloadInPreferences(message)
 
         if (hasDataPayload(message)) {
-            PELogger.debug("RemoteMessage data payload: " + message.data)
+            PELog.v(PESubsystem.NOTIFICATION) { "RemoteMessage data payload: " + message.data }
         }
         try {
             val jsonObject = (message.data as? Map<*, *>?)?.let { JSONObject(it) }
@@ -59,7 +66,7 @@ internal class PEFirebaseMessagingService : FirebaseMessagingService() {
 
             }
         } catch (e: Exception) {
-            PELogger.error("onMessageReceived: error", e)
+            PELog.wOnce(PESubsystem.NOTIFICATION, "fcm-onMessageReceived", e) { "Could not process a received push; that notification is not shown" }
         }
     }
 
@@ -147,32 +154,46 @@ internal class PEFirebaseMessagingService : FirebaseMessagingService() {
         try {
             peNotificationManager.setChannelInformation(resolvedChannelId, payload, isDefaultChannel, notificationBuilder, false)
         } catch (e: Exception) {
-            PELogger.error("sendNotification: error", e)
+            PELog.wOnce(PESubsystem.NOTIFICATION, "fcm-sendNotification", e) { "Could not post a received push; that notification is not shown" }
         }
     }
 
     /**
      * API call to upgrade token when new token is generated.
      *
+     * Only for an existing subscriber: on a fresh install (or with an App ID the server never
+     * accepted) there is no subscriber hash and no site ID, and the upgrade was sent as
+     * `{"device_token_hash":"","site_id":0}` with an empty App ID header, which the API
+     * answers with a 400. Nothing is lost by skipping it: `PushEngage.subscribe()` asks
+     * Firebase for the token on every build(), stores it, and the registration
+     * (subscriber/add) sends it.
+     *
      * @param token
      */
     private fun upgradeToken(token: String) {
-        prefs = PEPrefs(this)
-        PELogger.debug("onNewToken: upgrading subscriber with new FCM token: $token")
+        val prefs = PEPrefs(this)
+        this.prefs = prefs
+        val appId = prefs.siteKey
+        if (appId.isNullOrBlank() || PEAppId.isPlaceholder(appId) ||
+            prefs.hash.isNullOrEmpty() || (prefs.siteId ?: 0L) == 0L) {
+            PELog.d(PESubsystem.FCM) { "onNewToken: not registered yet; the token is sent with the next registration" }
+            return
+        }
+        PELog.d(PESubsystem.FCM) { "onNewToken: upgrading subscriber with new FCM token" }
         var upgradeSubscriberRequest = UpgradeSubscriberRequest()
-        val subscription = upgradeSubscriberRequest.Subscription(token, prefs?.projectId)
-        upgradeSubscriberRequest = UpgradeSubscriberRequest(prefs?.hash, subscription, prefs?.siteId)
+        val subscription = upgradeSubscriberRequest.Subscription(token, prefs.projectId)
+        upgradeSubscriberRequest = UpgradeSubscriberRequest(prefs.hash, subscription, prefs.siteId)
         val addRecordsResponseCall = RestClient.getBackendClient(applicationContext).upgradeSubscriber(upgradeSubscriberRequest)
         addRecordsResponseCall.enqueue(object : Callback<ResponseBody?> {
             override fun onResponse(call: Call<ResponseBody?>, response: Response<ResponseBody?>) {
-                PELogger.debug("upgradeSubscriber response: ${response.code()} ${if (response.isSuccessful) "success" else "failed"}")
+                PELog.d(PESubsystem.SUBSCRIBE) { "upgradeSubscriber response: ${response.code()} ${if (response.isSuccessful) "success" else "failed"}" }
                 if (response.isSuccessful) {
-                    prefs?.setDeviceToken(token)
+                    prefs.setDeviceToken(token)
                 }
             }
 
             override fun onFailure(call: Call<ResponseBody?>, t: Throwable) {
-                PELogger.error("upgradeSubscriber failed", t)
+                PELog.d(PESubsystem.SUBSCRIBE, t) { "upgradeSubscriber failed" }
             }
         })
     }

@@ -11,13 +11,13 @@ import android.media.RingtoneManager
 import android.net.Uri
 import android.os.Build
 import android.text.TextUtils
-import android.util.Log
 import androidx.annotation.RequiresApi
 import androidx.core.app.NotificationCompat
 import com.pushengage.pushengage.Database.ChannelEntity
 import com.pushengage.pushengage.Database.DaoInterface
 import com.pushengage.pushengage.helper.PEConstants
-import com.pushengage.pushengage.helper.PELogger
+import com.pushengage.pushengage.logging.PELog
+import com.pushengage.pushengage.logging.PESubsystem
 import com.pushengage.pushengage.model.PEChannelImportance
 import com.pushengage.pushengage.model.PENotificationVisibility
 import com.pushengage.pushengage.model.payload.FCMPayloadModel
@@ -56,6 +56,7 @@ internal class PENotificationChannelHelper(private val context: Context,
         if (channelEntity == null) {
             if (isDefault || didFetchChannelInfo) {
                 createDefaultChannelIfRequired()
+                useDefaultChannelIfMissing(notificationBuilder)
                 publishNotification()
             } else {
                 channelInfo()
@@ -74,7 +75,31 @@ internal class PENotificationChannelHelper(private val context: Context,
                 setNotificationSound(channelEntity, notificationBuilder)
                 setNotificationVibration(channelEntity, notificationBuilder)
             }
+            useDefaultChannelIfMissing(notificationBuilder)
             publishNotification()
+        }
+    }
+
+    /**
+     * The builder is bound to the server-chosen channel when it is created. When that channel
+     * could not be set up — the channel lookup failed or returned no channel, or the package is
+     * at the channel cap — Android drops the post ("No Channel found") and the user never sees
+     * the notification, although it was already reported as viewed. Move it to the default
+     * channel instead. A channel that exists on the device is left untouched.
+     */
+    private fun useDefaultChannelIfMissing(notificationBuilder: NotificationCompat.Builder) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        try {
+            val boundChannelId = notificationBuilder.build().channelId
+            if (boundChannelId != null && notificationManager.getNotificationChannel(boundChannelId) == null) {
+                PELog.d(PESubsystem.NOTIFICATION) { "Channel $boundChannelId is not set up on this device; posting on the default channel" }
+                if (notificationManager.getNotificationChannel(PEConstants.DEFAULT_CHANNEL_ID) == null) {
+                    createDefaultChannelIfRequired()
+                }
+                notificationBuilder.setChannelId(PEConstants.DEFAULT_CHANNEL_ID)
+            }
+        } catch (e: Exception) {
+            PELog.wOnce(PESubsystem.NOTIFICATION, "channel-check", e) { "Could not check a push's notification channel; if that channel is missing, the notification is not shown" }
         }
     }
 
@@ -83,8 +108,31 @@ internal class PENotificationChannelHelper(private val context: Context,
      */
     private fun createDefaultChannelIfRequired() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(PEConstants.DEFAULT_CHANNEL_ID, PEConstants.DEFAULT_CHANNEL_NAME, NotificationManager.IMPORTANCE_DEFAULT)
-            notificationManager.createNotificationChannel(channel)
+            // createNotificationChannel throws IllegalStateException ("Limit exceed; cannot
+            // create more channels") once the package is at the platform channel cap. This
+            // runs on the host main thread from the push pipeline, so an uncaught throw would
+            // crash the host app on every push. Contain it: a missing default channel only
+            // means the notification is not shown, never a crash.
+            try {
+                val channel = NotificationChannel(PEConstants.DEFAULT_CHANNEL_ID, PEConstants.DEFAULT_CHANNEL_NAME, NotificationManager.IMPORTANCE_DEFAULT)
+                notificationManager.createNotificationChannel(channel)
+            } catch (e: Exception) {
+                PELog.wOnce(PESubsystem.NOTIFICATION, "default-channel", e) { "Could not create the default notification channel; pushes that need it are not shown" }
+            }
+        }
+    }
+
+    /**
+     * True when the package already holds at least [PEConstants.MAX_NOTIFICATION_CHANNELS]
+     * notification channels, i.e. is close to the OS per-package cap. Used to stop the SDK
+     * from registering further server-chosen channels and tipping the host over the limit.
+     */
+    @RequiresApi(Build.VERSION_CODES.O)
+    private fun isNearChannelLimit(): Boolean {
+        return try {
+            notificationManager.notificationChannels.size >= PEConstants.MAX_NOTIFICATION_CHANNELS
+        } catch (e: Exception) {
+            false
         }
     }
 
@@ -124,7 +172,7 @@ internal class PENotificationChannelHelper(private val context: Context,
                 notificationBuilder.setLights(Color.parseColor("#" + channelEntity.ledColorCode), 1000, 1000)
             }
         } catch (e: Exception) {
-            PELogger.error("Set notification LED color", e)
+            PELog.d(PESubsystem.NOTIFICATION, e) { "Channel '${channelEntity.channelId}': LED colour '${channelEntity.ledColorCode?.take(MAX_VALUE)}' from the channel settings is invalid; using the default" }
         }
     }
 
@@ -156,21 +204,38 @@ internal class PENotificationChannelHelper(private val context: Context,
                                             channelImportance: Int,
                                             visibility: Int) {
         if (!TextUtils.isEmpty(channelId) && !TextUtils.isEmpty(channelEntity.channelName)) {
-            var channel = NotificationChannel(channelId, channelEntity?.channelName, channelImportance)
-            if (!TextUtils.isEmpty(channelEntity?.channelDescription)) channel?.description = channelEntity?.channelDescription
-            channel = setChannelSound(channel, channelEntity?.sound, channelEntity?.soundFile)
-            channel = setChannelVibration(channel, channelEntity?.vibration, channelEntity?.vibrationPattern)
-            channel = setChannelLedColor(channel, channelEntity?.ledColor, channelEntity?.ledColorCode)
-            channel.lockscreenVisibility = visibility
-            val badges = channelEntity?.badges
-            if (badges != null) {
-                channel.setShowBadge(badges)
+            // Each distinct server-chosen channel id creates a new system channel. Re-registering
+            // an existing id is a harmless update, but a brand-new id adds to the package channel
+            // count, which the platform caps (5000 on Android 12L+). A hostile backend can mint
+            // unbounded ids, so once near the cap we refuse to add another and fall back to the
+            // default channel, and we wrap creation so the cap exception can never crash the host
+            // (this runs on the main thread from the push callback).
+            try {
+                val isNewChannel = notificationManager.getNotificationChannel(channelId) == null
+                if (isNewChannel && isNearChannelLimit()) {
+                    PELog.wOnce(PESubsystem.NOTIFICATION, "channel-limit", null) { "The app holds ${PEConstants.MAX_NOTIFICATION_CHANNELS} or more notification channels, close to the system limit; channel '$channelId' was not created and its pushes use the default channel. Delete notification channels the app no longer uses." }
+                    createDefaultChannelIfRequired()
+                    return
+                }
+                var channel = NotificationChannel(channelId, channelEntity?.channelName, channelImportance)
+                if (!TextUtils.isEmpty(channelEntity?.channelDescription)) channel?.description = channelEntity?.channelDescription
+                channel = setChannelSound(channel, channelEntity?.sound, channelEntity?.soundFile)
+                channel = setChannelVibration(channel, channelEntity?.vibration, channelEntity?.vibrationPattern)
+                channel = setChannelLedColor(channel, channelEntity?.ledColor, channelEntity?.ledColorCode)
+                channel.lockscreenVisibility = visibility
+                val badges = channelEntity?.badges
+                if (badges != null) {
+                    channel.setShowBadge(badges)
+                }
+                if (!TextUtils.isEmpty(channelEntity?.groupId) && !TextUtils.isEmpty(channelEntity?.groupName)) {
+                    notificationManager.createNotificationChannelGroup(NotificationChannelGroup(channelEntity?.groupId, channelEntity?.groupName))
+                    channel?.group = channelEntity?.groupId
+                }
+                notificationManager.createNotificationChannel(channel)
+            } catch (e: Exception) {
+                PELog.wOnce(PESubsystem.NOTIFICATION, "channel-create:$channelId", e) { "Could not create notification channel '$channelId'; its pushes use the default channel" }
+                createDefaultChannelIfRequired()
             }
-            if (!TextUtils.isEmpty(channelEntity?.groupId) && !TextUtils.isEmpty(channelEntity?.groupName)) {
-                notificationManager.createNotificationChannelGroup(NotificationChannelGroup(channelEntity?.groupId, channelEntity?.groupName))
-                channel?.group = channelEntity?.groupId
-            }
-            notificationManager.createNotificationChannel(channel)
         }
     }
 
@@ -194,7 +259,7 @@ internal class PENotificationChannelHelper(private val context: Context,
                 notificationBuilder.setVibrate(array)
             }
         } catch (e: Exception) {
-            PELogger.error("Set notification vibration", e)
+            PELog.d(PESubsystem.NOTIFICATION, e) { "Channel '${channelEntity.channelId}': vibration pattern '${channelEntity.vibrationPattern?.take(MAX_VALUE)}' from the channel settings is invalid; using the default" }
         }
     }
 
@@ -215,7 +280,7 @@ internal class PENotificationChannelHelper(private val context: Context,
                 notificationBuilder.setSound(soundUri)
             }
         } catch (e: Exception) {
-            PELogger.error("Set notification sound", e)
+            PELog.d(PESubsystem.NOTIFICATION, e) { "Channel '${channelEntity.channelId}': sound '${channelEntity.soundFile?.take(MAX_VALUE)}' from the channel settings could not be applied; using the default" }
         }
     }
 
@@ -247,7 +312,7 @@ internal class PENotificationChannelHelper(private val context: Context,
                 channel.setSound(soundUri, audioAttributes)
             }
         } catch (e: Exception) {
-            PELogger.error("Set Notification Sound for Channel", e)
+            PELog.d(PESubsystem.NOTIFICATION, e) { "Channel '${channel.id}': sound '${soundFile?.take(MAX_VALUE)}' from the channel settings could not be applied; using the default" }
         }
         return channel
     }
@@ -276,7 +341,7 @@ internal class PENotificationChannelHelper(private val context: Context,
                 channel.vibrationPattern = array
             }
         } catch (e: Exception) {
-            PELogger.error("Set Channel Vibration", e)
+            PELog.d(PESubsystem.NOTIFICATION, e) { "Channel '${channel.id}': vibration pattern '${vibrationPattern?.take(MAX_VALUE)}' from the channel settings is invalid; using the default" }
         }
         return channel
     }
@@ -301,9 +366,13 @@ internal class PENotificationChannelHelper(private val context: Context,
                 channel.lightColor = Color.parseColor("#$colorCode")
             }
         } catch (e: Exception) {
-            PELogger.error("Set LED Color for Channel", e)
+            PELog.d(PESubsystem.NOTIFICATION, e) { "Channel '${channel.id}': LED colour '${colorCode?.take(MAX_VALUE)}' from the channel settings is invalid; using the default" }
         }
         return channel
     }
 
+    private companion object {
+        /** Server-supplied values quoted in a log line are cut to this many characters. */
+        const val MAX_VALUE = 100
+    }
 }

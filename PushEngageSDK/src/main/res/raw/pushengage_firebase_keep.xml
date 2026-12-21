@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Keeps the Firebase settings that the google-services plugin writes as string
+  resources. Firebase reads them by name at run time, so the resource shrinker
+  (shrinkResources true) can't see that they are used. The firebase-common version
+  the SDK depends on (19.4.0) ships no keep file of its own, and the resource
+  shrinker in Android Gradle plugin 9 then removed google_app_id: Firebase did not
+  start and the app never got a push token. firebase-common 21 ships the same list.
+  Names that an app doesn't define are ignored.
+-->
+<resources xmlns:tools="http://schemas.android.com/tools"
+    tools:keep="@string/google_app_id,@string/gcm_defaultSenderId,@string/google_api_key,@string/firebase_database_url,@string/ga_trackingId,@string/google_storage_bucket,@string/project_id" />

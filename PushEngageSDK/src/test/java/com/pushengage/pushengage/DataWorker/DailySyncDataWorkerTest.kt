@@ -1,6 +1,7 @@
 package com.pushengage.pushengage.DataWorker
 
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import androidx.core.app.NotificationManagerCompat
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.ListenableWorker
@@ -8,12 +9,15 @@ import androidx.work.WorkerParameters
 import com.pushengage.pushengage.PushEngage
 import com.pushengage.pushengage.RestClient.RestClient
 import com.pushengage.pushengage.helper.PEPrefs
+import com.pushengage.pushengage.logging.PELog
+import com.pushengage.pushengage.logging.PELogLevel
 import com.pushengage.pushengage.model.request.UpdateSubscriberStatusRequest
 import com.pushengage.pushengage.model.response.NetworkResponse
 import okhttp3.Request
 import okio.Timeout
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -77,6 +81,39 @@ class DailySyncDataWorkerTest {
         pushEngageStatic.close()
         notificationManagerCompatStatic.close()
         restClientStatic.close()
+    }
+
+    @Test
+    fun doWork_initialisesPELog_soADebuggableAppGetsItsDebugDefault() {
+        // A worker can run in a process where Builder.build() never ran: until PELog.init,
+        // a debuggable app would get release levels and listener behaviour.
+        context.applicationInfo.flags = context.applicationInfo.flags or ApplicationInfo.FLAG_DEBUGGABLE
+        PELog.resetForTest()
+        assertFalse(PELog.isDebuggableApp)
+        Mockito.`when`(notificationManagerCompat.areNotificationsEnabled()).thenReturn(true)
+        try {
+            worker.doWork()
+            assertTrue(PELog.isDebuggableApp)
+            assertEquals(PELogLevel.DEBUG, PELog.level())
+        } finally {
+            PELog.resetForTest()
+        }
+    }
+
+    @Test
+    fun doWork_whenTheWorkThrows_returnsFailure_andWarnsOnce() {
+        PELog.resetForTest()
+        org.robolectric.shadows.ShadowLog.clear()
+        Mockito.`when`(notificationManagerCompat.areNotificationsEnabled()).thenThrow(RuntimeException("boom"))
+        try {
+            assertTrue(worker.doWork() is ListenableWorker.Result.Failure)
+            assertTrue(worker.doWork() is ListenableWorker.Result.Failure)
+            val warnings = org.robolectric.shadows.ShadowLog.getLogs()
+                .filter { it.tag == PELog.TAG && it.type == android.util.Log.WARN }
+            assertEquals(warnings.map { it.msg }.toString(), 1, warnings.count { it.msg.startsWith("[WORKER] Daily sync failed") })
+        } finally {
+            PELog.resetForTest()
+        }
     }
 
     @Test

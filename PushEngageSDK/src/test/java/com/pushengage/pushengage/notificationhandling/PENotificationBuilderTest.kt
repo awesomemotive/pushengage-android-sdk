@@ -256,8 +256,8 @@ class PENotificationBuilderTest {
 
         assertEquals(1, notification.actions?.size ?: 0)
         assertEquals("Open", notification.actions[0].title)
-        // Action icon resource id must be 0 (no icon) — historically the trigger for the
-        // erroneous PELogger.error call.
+        // Action icon resource id must be 0 (no icon) — historically the trigger for an
+        // erroneous error-level log line.
         assertEquals(0, notification.actions[0].icon)
     }
 

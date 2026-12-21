@@ -4,7 +4,8 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
 import androidx.core.app.NotificationManagerCompat
-import com.pushengage.pushengage.helper.PELogger
+import com.pushengage.pushengage.logging.PELog
+import com.pushengage.pushengage.logging.PESubsystem
 import java.util.Locale
 import java.util.TimeZone
 
@@ -29,7 +30,7 @@ internal class IAMDevicePropertiesManager private constructor(context: Context) 
     fun setUserAttribute(key: String, value: String) {
         val prefKey = USER_ATTRIBUTE_PREFIX + key
         preferences.edit().putString(prefKey, value).apply()
-        PELogger.debug("Custom property set: $key = $value")
+        PELog.v(PESubsystem.IAM) { "Custom property set: $key = $value" }
     }
     
     /**
@@ -89,7 +90,7 @@ internal class IAMDevicePropertiesManager private constructor(context: Context) 
         return try {
             appContext.packageManager.getPackageInfo(appContext.packageName, 0).versionName
         } catch (e: Exception) {
-            PELogger.error("Could not read host app version: ${e.message}", e)
+            PELog.d(PESubsystem.IAM, e) { "Could not read the host app version; app_version rules do not match" }
             null
         }
     }
@@ -142,10 +143,10 @@ internal class IAMDevicePropertiesManager private constructor(context: Context) 
         editor.putBoolean(SUBSCRIBER_STATE_LOADED_KEY, true)
         editor.apply()
 
-        PELogger.debug(
+        PELog.d(PESubsystem.IAM) {
             "IAM subscriber state applied: ${segments.size} segment(s), " +
                     "${attributes.size} attribute(s), ${scalars.size} scalar(s)"
-        )
+        }
     }
 
     /**
@@ -167,7 +168,7 @@ internal class IAMDevicePropertiesManager private constructor(context: Context) 
             return
         }
 
-        PELogger.debug("IAM subscriber identity changed — discarding the cached snapshot")
+        PELog.d(PESubsystem.IAM) { "IAM subscriber identity changed — discarding the cached snapshot" }
         clearSubscriberState(identity)
     }
 
@@ -216,7 +217,7 @@ internal class IAMDevicePropertiesManager private constructor(context: Context) 
     fun removeUserAttribute(key: String) {
         val prefKey = USER_ATTRIBUTE_PREFIX + key
         preferences.edit().remove(prefKey).apply()
-        PELogger.debug("Custom property removed: $key")
+        PELog.v(PESubsystem.IAM) { "Custom property removed: $key" }
     }
     
     /**
@@ -233,7 +234,7 @@ internal class IAMDevicePropertiesManager private constructor(context: Context) 
         }
         
         editor.apply()
-        PELogger.debug("All custom properties cleared")
+        PELog.d(PESubsystem.IAM) { "All custom properties cleared" }
     }
     
     companion object {

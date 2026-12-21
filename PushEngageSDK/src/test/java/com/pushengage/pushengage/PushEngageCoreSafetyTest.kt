@@ -1,6 +1,7 @@
 package com.pushengage.pushengage
 
 import android.content.Context
+import android.util.Log
 import androidx.fragment.app.FragmentActivity
 import androidx.test.core.app.ApplicationProvider
 import com.google.android.gms.tasks.OnCompleteListener
@@ -9,6 +10,7 @@ import com.google.firebase.FirebaseApp
 import com.google.firebase.messaging.FirebaseMessaging
 import com.pushengage.pushengage.Callbacks.PushEngageResponseCallback
 import com.pushengage.pushengage.helper.PEPrefs
+import com.pushengage.pushengage.logging.PELog
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -23,6 +25,7 @@ import org.mockito.kotlin.whenever
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLog
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28])
@@ -35,6 +38,8 @@ class PushEngageCoreSafetyTest {
 
     @Before
     fun setUp() {
+        // Retries go to a recorder, never to a real timer that could fire in a later test.
+        PushEngageTestSupport.installRecordingRetryScheduler()
         context = ApplicationProvider.getApplicationContext()
         context.getSharedPreferences("PushEngage", Context.MODE_PRIVATE).edit().clear().commit()
 
@@ -45,6 +50,7 @@ class PushEngageCoreSafetyTest {
 
     @After
     fun tearDown() {
+        PushEngageTestSupport.restoreRetryScheduler()
         setStaticField("context", originalContext)
         setStaticField("prefs", originalPrefs)
         setStaticField("isFirebaseApiCallInProgress", originalInProgress)
@@ -213,6 +219,97 @@ class PushEngageCoreSafetyTest {
             firebaseMessagingStatic.close()
             firebaseAppStatic.close()
         }
+    }
+
+    private fun pe1003Warnings() = ShadowLog.getLogs()
+        .filter { it.tag == "PushEngage" && it.type == Log.WARN && it.msg.startsWith("[PE-1003]") }
+
+    @Test
+    fun apiBeforeBuild_warnsPE1003_oncePerMethod() {
+        PushEngageTestSupport.resetSingleton()
+        ShadowLog.clear(); PELog.resetForTest()
+        PushEngage.setWrapperVersion("1.0.0")
+        PushEngage.setWrapperVersion("1.0.0")
+        // A catalogued error prints three lines ([PE-1003] headline, Fix:, Docs:); count headlines.
+        val warns = ShadowLog.getLogs().filter { it.tag == "PushEngage" && it.type == Log.WARN && it.msg.startsWith("[PE-") }
+        assertEquals(1, warns.size)
+        assertTrue(warns[0].msg.startsWith("[PE-1003] PushEngage.setWrapperVersion() was called before the SDK was initialized"))
+    }
+
+    @Test
+    fun apiBeforeBuild_differentMethods_eachWarnOnce() {
+        PushEngageTestSupport.resetSingleton()
+        ShadowLog.clear(); PELog.resetForTest()
+        PushEngage.setWrapperVersion("1.0.0")
+        PushEngage.setSmallIconResource("ic_bell")
+        PushEngage.setBadgeCount(3)
+        PushEngage.setBadgeCount(0)
+        val warns = pe1003Warnings()
+        assertEquals(3, warns.size)
+        assertTrue(warns.any { it.msg.startsWith("[PE-1003] PushEngage.setWrapperVersion()") })
+        assertTrue(warns.any { it.msg.startsWith("[PE-1003] PushEngage.setSmallIconResource()") })
+        assertTrue(warns.any { it.msg.startsWith("[PE-1003] PushEngage.setBadgeCount()") })
+    }
+
+    @Test
+    fun callbackApiBeforeBuild_failsCallback_andWarnsPE1003WithMethodName() {
+        PushEngageTestSupport.resetSingleton()
+        ShadowLog.clear(); PELog.resetForTest()
+        val failures = mutableListOf<String?>()
+        val cb = object : PushEngageResponseCallback {
+            override fun onSuccess(responseObject: Any?) {}
+            override fun onFailure(errorCode: Int?, errorMessage: String?) { failures += errorMessage }
+        }
+        PushEngage.getSubscriberAttributes(cb)
+        PushEngage.getSubscriberAttributes(cb)
+        PushEngage.getSubscriberAttributes(null)
+        // The callback still fails every time; the warning prints once for the method.
+        assertEquals(listOf<String?>("SDK not initialized", "SDK not initialized"), failures)
+        val warns = pe1003Warnings()
+        assertEquals(1, warns.size)
+        assertTrue(warns[0].msg, warns[0].msg.startsWith("[PE-1003] PushEngage.getSubscriberAttributes() was called before the SDK was initialized"))
+    }
+
+    @Test
+    fun hostCallbackApisBeforeBuild_failTheCallback_andWarnPE1003WithMethodName() {
+        PushEngageTestSupport.resetSingleton()
+        ShadowLog.clear(); PELog.resetForTest()
+        val cb = PushEngageTestSupport.RecordingCallback()
+        PushEngage.getSubscriptionStatus(cb)
+        PushEngage.getSubscriptionNotificationStatus(cb)
+        PushEngage.getSubscriberId(cb)
+        PushEngage.unsubscribe(cb)
+        PushEngage.subscribe(Robolectric.buildActivity(FragmentActivity::class.java).setup().get(), cb)
+        assertEquals("SDK not initialized", cb.failureMessage)
+        val warns = pe1003Warnings().map { it.msg }
+        for (name in listOf("getSubscriptionStatus", "getSubscriptionNotificationStatus", "getSubscriberId",
+                "unsubscribe", "subscribe")) {
+            assertEquals(warns.toString(), 1, warns.count { it.startsWith("[PE-1003] PushEngage.$name() was called") })
+        }
+        assertEquals(warns.toString(), 5, warns.size)
+    }
+
+    @Test
+    fun sdkInternalCallersBeforeBuild_doNotWarnPE1003() {
+        // NetworkChangeReceiver and PEPermissionHelperActivity call these whether or not the
+        // host has called build(); the developer did nothing wrong.
+        PushEngageTestSupport.resetSingleton()
+        ShadowLog.clear(); PELog.resetForTest()
+        assertEquals("denied", PushEngage.getNotificationPermissionStatus())
+        PushEngage.subscribe()
+        PushEngage::class.java.getDeclaredMethod("maybeAutoSubscribe").apply { isAccessible = true }.invoke(null)
+        assertEquals(emptyList<ShadowLog.LogItem>(), pe1003Warnings())
+    }
+
+    @Test
+    fun resetSingleton_installsARecordingRetryScheduler_whenNoneIsInstalled() {
+        PushEngageTestSupport.restoreRetryScheduler()
+        PushEngageTestSupport.resetSingleton()
+        assertTrue(PushEngage.retryScheduler is PushEngageTestSupport.RecordingRetryScheduler)
+        // An installed recorder is kept, so a test's own handle stays valid.
+        val mine = PushEngageTestSupport.installRecordingRetryScheduler()
+        PushEngageTestSupport.resetSingleton()
+        assertTrue(PushEngage.retryScheduler === mine)
     }
 
     private fun getStaticField(fieldName: String): Any? =

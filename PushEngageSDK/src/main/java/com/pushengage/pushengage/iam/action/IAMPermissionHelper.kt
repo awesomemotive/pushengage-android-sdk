@@ -2,7 +2,8 @@ package com.pushengage.pushengage.iam.action
 
 import android.app.Activity
 import android.content.pm.PackageManager
-import com.pushengage.pushengage.helper.PELogger
+import com.pushengage.pushengage.logging.PELog
+import com.pushengage.pushengage.logging.PESubsystem
 
 /**
  * Notification-permission utilities for in-app messaging.
@@ -28,10 +29,10 @@ internal object IAMPermissionHelper {
                 activity, 
                 "android.permission.POST_NOTIFICATIONS"
             ) == PackageManager.PERMISSION_GRANTED
-            PELogger.debug("IAMPermissionHelper: Notification permission is ${if (granted) "granted" else "not granted"}")
+            PELog.v(PESubsystem.IAM) { "IAMPermissionHelper: Notification permission is ${if (granted) "granted" else "not granted"}" }
             return granted
         }
-        PELogger.debug("IAMPermissionHelper: Device running Android < 13, permission not required")
+        PELog.v(PESubsystem.IAM) { "IAMPermissionHelper: Device running Android < 13, permission not required" }
         return true // For older Android versions, permission is granted at install time
     }
 } 

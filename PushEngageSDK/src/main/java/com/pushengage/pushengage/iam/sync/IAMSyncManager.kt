@@ -16,7 +16,8 @@ import com.pushengage.pushengage.iam.network.IAMNetworkService
 import com.pushengage.pushengage.iam.network.IAMNetworkServiceImpl
 import com.pushengage.pushengage.iam.network.IAMReportOutcome
 import com.pushengage.pushengage.iam.repository.IAMRepository
-import com.pushengage.pushengage.helper.PELogger
+import com.pushengage.pushengage.logging.PELog
+import com.pushengage.pushengage.logging.PESubsystem
 import java.util.concurrent.TimeUnit
 
 /**
@@ -49,7 +50,7 @@ internal class IAMSyncManager @JvmOverloads constructor(
      * @param callback Optional callback to be notified of sync completion
      */
     fun syncMessages(siteId: String, callback: SyncCallback? = null) {
-        PELogger.debug("Starting campaign sync for site: $siteId")
+        PELog.d(PESubsystem.IAM) { "Starting campaign sync for site: $siteId" }
 
         val siteKey = prefs.siteKey?.takeIf { it.isNotEmpty() } ?: siteId
 
@@ -57,7 +58,7 @@ internal class IAMSyncManager @JvmOverloads constructor(
             override fun onSuccess(data: IAMCampaignSyncResult) {
                 when (data.status) {
                     IAMCampaignSyncResult.Status.ACTIVE -> {
-                        PELogger.debug("Sync ACTIVE: ${data.campaigns.size} campaigns, version ${data.version}")
+                        PELog.d(PESubsystem.IAM) { "Sync ACTIVE: ${data.campaigns.size} campaigns, version ${data.version}" }
                         prefs.iamStatus = PEConstants.ACTIVE
                         // Persist the analytics host (from the metadata api block)
                         // for the standalone analytics uploader. The campaigns host
@@ -78,10 +79,10 @@ internal class IAMSyncManager @JvmOverloads constructor(
                             if (written) {
                                 data.version?.let { prefs.iamVersion = it }
                             } else {
-                                PELogger.error(
+                                PELog.d(PESubsystem.IAM) {
                                     "IAM campaign persist failed; keeping version " +
                                         "${prefs.iamVersion} so the next sync retries"
-                                )
+                                }
                             }
                             callback?.onComplete(written)
                         }
@@ -100,12 +101,12 @@ internal class IAMSyncManager @JvmOverloads constructor(
                         // returned UNCHANGED, and never re-fetched — leaving the store
                         // empty and in-app messaging dead until someone happened to edit
                         // a campaign on the dashboard.
-                        PELogger.debug("Sync INACTIVE: IAM is off for this site, keeping stored campaigns")
+                        PELog.d(PESubsystem.IAM) { "Sync INACTIVE: IAM is off for this site, keeping stored campaigns" }
                         prefs.iamStatus = data.status.name.lowercase()
                         callback?.onComplete(true)
                     }
                     IAMCampaignSyncResult.Status.UNCHANGED -> {
-                        PELogger.debug("Sync UNCHANGED: nothing to fetch")
+                        PELog.d(PESubsystem.IAM) { "Sync UNCHANGED: nothing to fetch" }
                         // UNCHANGED is only reachable past the status gate, so the site
                         // is active — and saying so matters, because this is the branch a
                         // site that was switched off and back on lands in. The version
@@ -120,7 +121,7 @@ internal class IAMSyncManager @JvmOverloads constructor(
             }
 
             override fun onError(error: Exception) {
-                PELogger.error("Error syncing campaigns: ${error.message}")
+                PELog.d(PESubsystem.IAM, error) { "Campaign sync failed; the next sync retries" }
                 callback?.onComplete(false)
             }
         })
@@ -135,14 +136,14 @@ internal class IAMSyncManager @JvmOverloads constructor(
             return
         }
         
-        PELogger.debug("Reporting ${records.size} analytics records to server")
+        PELog.v(PESubsystem.IAM) { "Reporting ${records.size} analytics records to server" }
         
         networkService.reportAnalytics(records, object : IAMNetworkCallback<IAMReportOutcome> {
             override fun onSuccess(data: IAMReportOutcome) {
-                PELogger.debug(
+                PELog.v(PESubsystem.IAM) {
                     "Reported ${data.syncedIds.size}/${records.size} analytics records" +
                         if (data.allSynced) "" else " (partial — rest retried next pass)"
-                )
+                }
                 // Mark ONLY the delivered records — marking the whole batch on a
                 // partial delivery would lose the undelivered ones, and marking
                 // nothing would re-POST (double-count) the delivered ones.
@@ -150,7 +151,7 @@ internal class IAMSyncManager @JvmOverloads constructor(
             }
 
             override fun onError(error: Exception) {
-                PELogger.error("Error reporting analytics: ${error.message}")
+                PELog.d(PESubsystem.IAM, error) { "Reporting IAM display analytics failed; retried on the next pass" }
                 // Analytics reporting failures are non-critical, so we just log them
             }
         })
@@ -165,14 +166,14 @@ internal class IAMSyncManager @JvmOverloads constructor(
             return
         }
         
-        PELogger.debug("Reporting ${events.size} analytics events to server")
+        PELog.v(PESubsystem.IAM) { "Reporting ${events.size} analytics events to server" }
         
         networkService.reportAnalyticsEvents(events, object : IAMNetworkCallback<IAMReportOutcome> {
             override fun onSuccess(data: IAMReportOutcome) {
-                PELogger.debug(
+                PELog.v(PESubsystem.IAM) {
                     "Reported ${data.syncedIds.size}/${events.size} analytics events" +
                         if (data.allSynced) "" else " (partial — rest retried next pass)"
-                )
+                }
                 // Mark ONLY the delivered/local-only events (see reportAnalytics).
                 if (data.syncedIds.isNotEmpty()) {
                     repository.markAnalyticsEventsAsSynced(data.syncedIds)
@@ -188,7 +189,7 @@ internal class IAMSyncManager @JvmOverloads constructor(
             }
 
             override fun onError(error: Exception) {
-                PELogger.error("Error reporting analytics events: ${error.message}")
+                PELog.d(PESubsystem.IAM, error) { "Reporting IAM click analytics failed; retried on the next pass" }
                 // Analytics reporting failures are non-critical, so we just log them
             }
         })
@@ -199,7 +200,7 @@ internal class IAMSyncManager @JvmOverloads constructor(
      * Uses WorkManager to ensure reliable background execution
      */
     fun schedulePeriodicSync(siteId: String) {
-        PELogger.debug("Scheduling periodic message sync")
+        PELog.d(PESubsystem.IAM) { "Scheduling periodic message sync" }
         
         // Create network constraint - only run when network is available
         val constraints = Constraints.Builder()
@@ -225,8 +226,18 @@ internal class IAMSyncManager @JvmOverloads constructor(
                 ExistingPeriodicWorkPolicy.REPLACE,
                 syncWorkRequest
             )
+        } catch (e: IllegalStateException) {
+            // WorkManager.getInstance throws this when the host removed WorkManager's default
+            // initializer and does not initialize it itself: an integration the host can fix.
+            PELog.wOnce(PESubsystem.IAM, "iam-sync-schedule", e) {
+                "Could not schedule the background in-app message sync; campaigns update only at app open.\n" +
+                    "Fix: WorkManager is not initialized: if you removed its default initializer, " +
+                    "implement Configuration.Provider in your Application"
+            }
         } catch (e: Exception) {
-            PELogger.error("Could not schedule IAM periodic sync: ${e.message}", e)
+            PELog.d(PESubsystem.IAM, e) {
+                "Could not schedule the background in-app message sync (WorkManager); campaigns update only at app open"
+            }
         }
     }
 
@@ -234,11 +245,11 @@ internal class IAMSyncManager @JvmOverloads constructor(
      * Cancels periodic background sync
      */
     fun cancelPeriodicSync() {
-        PELogger.debug("Canceling periodic message sync")
+        PELog.d(PESubsystem.IAM) { "Canceling periodic message sync" }
         try {
             WorkManager.getInstance(context).cancelUniqueWork("iam_periodic_sync")
         } catch (e: Exception) {
-            PELogger.error("Could not cancel IAM periodic sync: ${e.message}", e)
+            PELog.d(PESubsystem.IAM, e) { "Could not cancel the background in-app message sync" }
         }
     }
     

@@ -54,19 +54,18 @@ class NotificationServiceCrashTest {
         setNetworkConnected(true)
     }
 
-    // --- onStartCommand null intent (PROVES BUG) ---
+    // --- onStartCommand null intent (H3: must not crash) ---
 
     /**
-     * PROVES BUG: When Android restarts a service (e.g., after low memory kill),
-     * it calls onStartCommand with null intent. The production code at line 52
-     * does `intent.getStringExtra(...)` without null check, causing NPE.
-     *
-     * This test will FAIL with NullPointerException on current code.
+     * H3: When Android restarts a service (e.g. after a low-memory kill) it may call
+     * onStartCommand with a null intent. The handler now returns without dereferencing it
+     * instead of throwing NullPointerException and crashing the host.
      */
-    @Test(expected = NullPointerException::class)
-    fun onStartCommand_nullIntent_crashes() {
+    @Test
+    fun onStartCommand_nullIntent_doesNotCrash() {
         val service = Robolectric.setupService(NotificationService::class.java)
-        service.onStartCommand(null, 0, 1)
+        val result = service.onStartCommand(null, 0, 1)
+        assertEquals(android.app.Service.START_NOT_STICKY, result)
     }
 
     // --- onStartCommand with valid intent ---

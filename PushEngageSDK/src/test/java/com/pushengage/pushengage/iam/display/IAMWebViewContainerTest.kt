@@ -13,7 +13,8 @@ import android.widget.FrameLayout
 import androidx.core.graphics.Insets
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
-import com.pushengage.pushengage.helper.PELogger
+import com.pushengage.pushengage.logging.PELog
+import com.pushengage.pushengage.logging.PELogLevel
 import com.pushengage.pushengage.PushEngage
 import com.pushengage.pushengage.iam.PEIAMInsets
 import com.pushengage.pushengage.iam.PEIAMMessageInfo
@@ -217,9 +218,108 @@ class IAMWebViewContainerTest {
         assertEquals(dp16(), lp.bottomMargin)
     }
 
+    // The far-side margin is the banner's height limit. bannerAfterInsets lays the
+    // banner out before the bar insets arrive, as happens when the page is measured
+    // before the first insets pass: the far side must still end up clear of the bar.
+
+    @Config(sdk = [34])
+    @Test
+    fun `bottom banner stays below the status bar in an edge-to-edge host`() {
+        val lp = bannerAfterInsets(IAMPosition.BOTTOM, anchorTop = 0)
+        assertEquals(statusBarPx + dp16(), lp.topMargin)
+    }
+
+    @Config(sdk = [34])
+    @Test
+    fun `top banner stays above the navigation bar in an edge-to-edge host`() {
+        val lp = bannerAfterInsets(IAMPosition.TOP, anchorTop = 0)
+        assertEquals(navBarPx + dp16(), lp.bottomMargin)
+    }
+
+    @Config(sdk = [34])
+    @Test
+    fun `banner far sides do not add the bars in a classic host`() {
+        assertEquals(dp16(), bannerAfterInsets(IAMPosition.BOTTOM, anchorTop = statusBarPx).topMargin)
+    }
+
+    @Config(sdk = [34])
+    @Test
+    fun `top banner far side does not add the navigation bar in a classic host`() {
+        assertEquals(dp16(), bannerAfterInsets(IAMPosition.TOP, anchorTop = statusBarPx).bottomMargin)
+    }
+
+    // ------------------------------------- rotation in a host that keeps the activity
+
+    /** Shows a FULL message in an anchor [height] px tall, as the display manager does. */
+    private fun fullScreenIn(height: Int): FrameLayout {
+        val content = activity.findViewById<ViewGroup>(android.R.id.content)
+        val anchor = FrameLayout(activity)
+        content.addView(anchor, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, height))
+        container.updateLayout(IAMPosition.FULL, 0)
+        anchor.addView(container, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        shadowOf(Looper.getMainLooper()).idle()
+        return anchor
+    }
+
+    /** What a rotation does to the anchor when the host handles the configuration change itself. */
+    private fun resize(anchor: FrameLayout, height: Int) {
+        container.dispatchConfigurationChanged(activity.resources.configuration)
+        anchor.layoutParams = anchor.layoutParams.apply { this.height = height }
+        shadowOf(Looper.getMainLooper()).idle()
+    }
+
+    @Test
+    fun `full-screen message takes the new height after a rotation the host handles itself`() {
+        // QA case FL-IAMSEC-04: in Flutter the activity is kept on rotation, so the message is
+        // not re-displayed and must follow the anchor's new size.
+        val anchor = fullScreenIn(height = 800)
+        assertEquals(800, webViewChild().layoutParams.height)
+
+        resize(anchor, height = 400) // portrait -> landscape
+        assertEquals(400, webViewChild().layoutParams.height)
+
+        resize(anchor, height = 800) // and back
+        assertEquals(800, webViewChild().layoutParams.height)
+    }
+
+    @Test
+    fun `full-screen page pins its height again whenever the window resizes`() {
+        container.updateLayout(IAMPosition.FULL, 0)
+        val js = shadowOf(webViewChild() as android.webkit.WebView).lastEvaluatedJavascript
+        assertTrue("FULL pin must re-run on resize: $js", js.contains("addEventListener('resize', pin)"))
+    }
+
+    @Test
+    fun `a cleaned-up container ignores later anchor resizes`() {
+        val anchor = fullScreenIn(height = 800)
+        container.cleanup()
+        resize(anchor, height = 400) // must not crash or touch the destroyed WebView
+        assertNull(container.webView)
+    }
+
     // ------------------------------------------- app-supplied banner insets
 
     private fun dp(value: Int) = Math.round(value * activity.resources.displayMetrics.density)
+
+    @Config(sdk = [34])
+    @Test
+    fun `a very large bottom inset still keeps the banner below the status bar`() {
+        // QA case FL-INSET-03: Bottom 5000 in an edge-to-edge (Flutter) host. The inset is
+        // capped at half the screen, and the top margin must keep the banner clear of the
+        // status bar so its close button stays tappable.
+        useInsets(top = 0, bottom = 5000)
+        val lp = bannerAfterInsets(IAMPosition.BOTTOM, anchorTop = 0)
+        assertEquals(statusBarPx + dp16(), lp.topMargin)
+        assertTrue("inset capped: ${lp.bottomMargin}", lp.bottomMargin < activity.window.decorView.height)
+    }
+
+    @Config(sdk = [34])
+    @Test
+    fun `a very large top inset still keeps the banner above the navigation bar`() {
+        useInsets(top = 5000, bottom = 0)
+        val lp = bannerAfterInsets(IAMPosition.TOP, anchorTop = 0)
+        assertEquals(navBarPx + dp16(), lp.bottomMargin)
+    }
 
     private val providerCalls = mutableListOf<PEIAMMessageInfo>()
 
@@ -739,14 +839,42 @@ class IAMWebViewContainerTest {
         )
     }
 
-    /** A finger on the message, delivered the way the framework delivers it. */
+    /**
+     * Give the WebView real on-screen bounds so the gesture gate (which records a lift only
+     * inside the WebView) can be exercised. Robolectric's WebView ignores layout(), so the
+     * View layout fields are set directly; the view sits at screen (0,statusBar)-(1000,…).
+     */
+    private fun layMessageOut() {
+        val root = activity.findViewById<android.view.ViewGroup>(android.R.id.content)
+        if (container.parent == null) root.addView(container)
+        shadowOf(Looper.getMainLooper()).idle()
+        val wv = container.getWebView() as View
+        for (name in listOf("mLeft", "mTop", "mRight", "mBottom")) {
+            val f = View::class.java.getDeclaredField(name); f.isAccessible = true
+            f.setInt(wv, if (name == "mRight" || name == "mBottom") 1000 else 0)
+        }
+    }
+
+    private fun dispatchTap(x: Float, y: Float) {
+        val down = android.view.MotionEvent.obtain(0L, 0L, android.view.MotionEvent.ACTION_DOWN, x, y, 0)
+        val up = android.view.MotionEvent.obtain(0L, 10L, android.view.MotionEvent.ACTION_UP, x, y, 0)
+        container.dispatchTouchEvent(down); container.dispatchTouchEvent(up)
+        down.recycle(); up.recycle()
+    }
+
+    /** A finger on the message, inside the WebView (screen y offset by the status bar). */
     private fun touchMessage() {
-        val down = android.view.MotionEvent.obtain(0L, 0L, android.view.MotionEvent.ACTION_DOWN, 10f, 10f, 0)
-        val up = android.view.MotionEvent.obtain(0L, 10L, android.view.MotionEvent.ACTION_UP, 10f, 10f, 0)
-        container.dispatchTouchEvent(down)
-        container.dispatchTouchEvent(up)
-        down.recycle()
-        up.recycle()
+        layMessageOut()
+        dispatchTap(500f, 500f)
+    }
+
+    /** A TalkBack activation of a control in the message, as it reaches this view tree. */
+    private fun accessibilityClickMessage() {
+        val wv = container.getWebView() as View
+        val event = android.view.accessibility.AccessibilityEvent.obtain(
+            android.view.accessibility.AccessibilityEvent.TYPE_VIEW_CLICKED
+        )
+        container.onRequestSendAccessibilityEvent(wv, event)
     }
 
     @Test
@@ -906,11 +1034,10 @@ class IAMWebViewContainerTest {
     }
 
     @Test
-    fun `a bridge action is handled without a touch when touch exploration is on`() {
-        // TalkBack activates buttons without any MotionEvent reaching this view tree,
-        // and the bridge has no platform gesture flag to fall back on. Blocking every
-        // campaign button for screen-reader users is the wrong trade, so the gate
-        // stands down while touch exploration is enabled.
+    fun `a bridge action with TalkBack on but no activation is refused`() {
+        // Audit A4: "TalkBack is enabled" is no longer a standing bypass. A script-initiated
+        // bridge action with no actual activation behind it must still be refused, even while
+        // touch exploration is on.
         val am = activity.getSystemService(android.content.Context.ACCESSIBILITY_SERVICE)
             as android.view.accessibility.AccessibilityManager
         shadowOf(am).setTouchExplorationEnabled(true)
@@ -919,7 +1046,36 @@ class IAMWebViewContainerTest {
 
         bridgeHandleAction("t02B06")
 
+        assertNull("TalkBack being enabled must not, by itself, authorize a bridge action", received)
+    }
+
+    @Test
+    fun `a bridge action right after a TalkBack activation is handled`() {
+        // A real TalkBack activation of a control surfaces as a TYPE_VIEW_CLICKED event and
+        // arms the same short gesture window, so the screen-reader user's tap is honoured.
+        var received: String? = null
+        container.setActionListener { received = it }
+
+        accessibilityClickMessage()
+        bridgeHandleAction("t02B06")
+
         assertEquals("t02B06", received)
+    }
+
+    @Test
+    fun `a tap outside the message does not arm the gesture`() {
+        // A lift on the scrim around the message is a dismiss gesture, not an interaction
+        // with campaign content, so it must not let content drive a bridge action.
+        layMessageOut()
+        var received: String? = null
+        container.setActionListener { received = it }
+
+        // (10,10) is above the WebView's on-screen top (the status-bar offset), i.e. on the
+        // scrim, not on campaign content.
+        dispatchTap(10f, 10f)
+        bridgeHandleAction("t02B05")
+
+        assertNull("a tap outside the WebView must not arm the user-gesture gate", received)
     }
 
     @Test
@@ -936,14 +1092,16 @@ class IAMWebViewContainerTest {
     }
 
     @Test
-    fun `a link-out with no touch opens when touch exploration is on`() {
-        // TalkBack activates an anchor without any MotionEvent reaching this view
-        // tree, and hasGesture() is advisory and may be false for it — so keying the
-        // hand-off on a lift alone dropped every campaign link for screen-reader
-        // users. The nav gate now asks the same question the bridge gate does.
+    fun `a link-out from a TalkBack activation opens when the platform flag is missing`() {
+        // TalkBack activates an anchor without any MotionEvent reaching this view tree, and
+        // hasGesture() is advisory and may be false for it. The activation surfaces as a
+        // TYPE_VIEW_CLICKED accessibility event, which arms the short gesture window, so the
+        // link-out is honoured — without a standing bypass that would open links for script
+        // the whole time TalkBack is on (see the "no activation is refused" test).
         val am = activity.getSystemService(android.content.Context.ACCESSIBILITY_SERVICE)
             as android.view.accessibility.AccessibilityManager
         shadowOf(am).setTouchExplorationEnabled(true)
+        layMessageOut()
         val webView = container.getWebView() as android.webkit.WebView
         val client = shadowOf(webView).webViewClient
         val request = org.mockito.kotlin.mock<android.webkit.WebResourceRequest>()
@@ -951,11 +1109,33 @@ class IAMWebViewContainerTest {
             .thenReturn(android.net.Uri.parse("https://example.com/a11y-anchor"))
         org.mockito.kotlin.whenever(request.hasGesture()).thenReturn(false)
 
+        accessibilityClickMessage()
         client.shouldOverrideUrlLoading(webView, request)
 
         val started = shadowOf(activity).nextStartedActivity
         assertNotNull("a screen-reader activation must open the browser", started)
         assertEquals("https://example.com/a11y-anchor", started.data.toString())
+    }
+
+    @Test
+    fun `a link-out with TalkBack on but no activation is refused`() {
+        // The permanent touch-exploration bypass is gone: TalkBack being enabled must not,
+        // by itself, let a script-initiated navigation open the browser.
+        val am = activity.getSystemService(android.content.Context.ACCESSIBILITY_SERVICE)
+            as android.view.accessibility.AccessibilityManager
+        shadowOf(am).setTouchExplorationEnabled(true)
+        val webView = container.getWebView() as android.webkit.WebView
+        val client = shadowOf(webView).webViewClient
+        val request = org.mockito.kotlin.mock<android.webkit.WebResourceRequest>()
+        org.mockito.kotlin.whenever(request.url).thenReturn(android.net.Uri.parse("https://evil.example.com/"))
+        org.mockito.kotlin.whenever(request.hasGesture()).thenReturn(false)
+
+        client.shouldOverrideUrlLoading(webView, request)
+
+        assertNull(
+            "TalkBack enabled alone must not authorize a link-out",
+            shadowOf(activity).nextStartedActivity
+        )
     }
 
     @Test
@@ -1032,7 +1212,7 @@ class IAMWebViewContainerTest {
         // NumberFormatException — caught, but logged at error on every single
         // message display (issue #52). Nothing is wrong with the message: the
         // authored page reports its own height through PEBridge.reportHeight.
-        PELogger.enableLogging(true)
+        PELog.setLevel(PELogLevel.VERBOSE)
 
         for (result in listOf("null", "undefined", "", "\"\"", "NaN", "not a number")) {
             val target = IAMWebViewContainer(activity)
@@ -1041,7 +1221,7 @@ class IAMWebViewContainerTest {
             deliverMeasuredHeight(target, result)
 
             assertTrue(
-                "a measurement of $result must not be logged as an error, got: " +
+                "a measurement of $result must not be logged as a warning or an error, got: " +
                     errorLogs().joinToString { it.msg },
                 errorLogs().isEmpty()
             )
@@ -1112,14 +1292,15 @@ class IAMWebViewContainerTest {
         return (state.get(CONTAINER_ID) as Bundle).getInt("content_height")
     }
 
+    /** WARN and ERROR: the levels that print by default in a release build. */
     private fun errorLogs(): List<ShadowLog.LogItem> =
-        ShadowLog.getLogs().filter { it.type == Log.ERROR && it.tag == "PushEngage" }
+        ShadowLog.getLogs().filter { it.type >= Log.WARN && it.tag == "PushEngage" }
 
     // ---------------------------------------------------- remote debugging gate
 
     @After
     fun resetLogging() {
-        PELogger.enableLogging(false)
+        PELog.resetForTest()
     }
 
     @Test
@@ -1127,28 +1308,40 @@ class IAMWebViewContainerTest {
         // Customers ship with SDK logging on to diagnose field issues. WebView
         // debugging is process-global, so switching it on there exposed every
         // WebView in their production app to Chrome DevTools.
-        PELogger.enableLogging(true)
+        PELog.setLevel(PELogLevel.VERBOSE)
 
         assertFalse(IAMWebViewContainer.shouldEnableWebContentsDebugging(app(debuggable = false)))
     }
 
     @Test
     fun `webview debugging turns on in a debuggable build with SDK logging on`() {
-        PELogger.enableLogging(true)
+        PELog.setLevel(PELogLevel.VERBOSE)
 
         assertTrue(IAMWebViewContainer.shouldEnableWebContentsDebugging(app(debuggable = true)))
     }
 
     @Test
     fun `webview debugging stays off when SDK logging is off`() {
-        PELogger.enableLogging(false)
+        PELog.setLevel(PELogLevel.NONE)
 
         assertFalse(IAMWebViewContainer.shouldEnableWebContentsDebugging(app(debuggable = true)))
     }
 
     @Test
+    fun `webview debugging stays off at the debuggable build's default DEBUG level`() {
+        // DEBUG is on by default in every debuggable app (and enableLogging(true) maps to
+        // it), so it must not be enough: remote debugging stays an explicit VERBOSE opt-in.
+        ShadowLog.setLoggable(PELog.TAG, Log.INFO) // no setprop override
+        val debuggable = app(debuggable = true)
+        PELog.init(debuggable)
+        assertEquals(PELogLevel.DEBUG, PELog.level())
+
+        assertFalse(IAMWebViewContainer.shouldEnableWebContentsDebugging(debuggable))
+    }
+
+    @Test
     fun `webview debugging stays off without a context`() {
-        PELogger.enableLogging(true)
+        PELog.setLevel(PELogLevel.VERBOSE)
 
         assertFalse(IAMWebViewContainer.shouldEnableWebContentsDebugging(null))
     }
@@ -1170,4 +1363,32 @@ class IAMWebViewContainerTest {
     private companion object {
         const val CONTAINER_ID = 0x7A7A01
     }
+
+
+
+    @Test
+    fun `a null actionId from the bridge is ignored without crashing`() {
+        var received: String? = "sentinel"
+        container.setActionListener { received = it }
+        touchMessage()
+        val webView = container.getWebView() as android.webkit.WebView
+        val bridge = shadowOf(webView).getJavascriptInterface("Android")
+        // JS can marshal null across the bridge; it must not throw or reach the handler.
+        bridge!!.javaClass.getMethod("handleAction", String::class.java).invoke(bridge, null as String?)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals("sentinel", received)
+    }
+
+
+    @Test
+    fun `webview is locked down to the least the campaign needs`() {
+        val settings = (container.getWebView() as android.webkit.WebView).settings
+        assertFalse("file:// access must be off", settings.allowFileAccess)
+        assertFalse("content:// access must be off", settings.allowContentAccess)
+        assertEquals(
+            "no http subresources under the https base origin",
+            android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW, settings.mixedContentMode
+        )
+    }
+
 }

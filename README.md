@@ -99,7 +99,7 @@ plugins {
 }
 
 dependencies {
-    implementation 'com.github.awesomemotive:pushengage-android-sdk:1.1.0'
+    implementation 'com.github.awesomemotive:pushengage-android-sdk:1.2.0'
     implementation platform('com.google.firebase:firebase-bom:26.1.1')
 }
 ```
@@ -215,7 +215,8 @@ String status = PushEngage.getNotificationPermissionStatus();
 
 | Category | Methods |
 |----------|---------|
-| **Setup** | `Builder.addContext().setAppId().build()`, `enableLogging`, `setSmallIconResource`, `setBadgeCount`, `setFcmConfigErrorListener`, `getSdkVersion` |
+| **Setup** | `Builder.addContext().setAppId().build()`, `setSmallIconResource`, `setBadgeCount`, `setFcmConfigErrorListener`, `getSdkVersion` |
+| **Logging** | `setLogLevel`, `setLogHandler` (`enableLogging` is deprecated) |
 | **Notification Taps** | `setNotificationOpenHandler` |
 | **Permissions** | `requestNotificationPermission`, `getNotificationPermissionStatus` |
 | **Subscription** | `subscribe`, `unsubscribe`, `getSubscriptionStatus`, `getSubscriptionNotificationStatus` |
@@ -251,7 +252,7 @@ Control the numeric badge associated with notifications the SDK builds afterward
 
 ### Set FCM Config Error Listener
 
-Register a callback that fires when the SDK detects a mismatch between your app's local Firebase configuration and the configuration registered for your PushEngage site. Use this during integration to catch sender-ID or project-ID drift early — when a mismatch is detected at sync time, the SDK also skips the subscriber-add call so a permanently-undeliverable subscriber is not created on the server. Pass `null` to clear a previously-registered listener.
+Register a callback that receives the SDK's configuration errors as they are detected: a missing, placeholder or unknown App ID, an inactive site, a rejected subscriber registration, a competing `FirebaseMessagingService`, and a mismatch between your app's local Firebase configuration and the one registered for your PushEngage site. Despite the name it is not limited to Firebase. `errorCode` is one of the `PEErrorCodes` constants and `message` is the same `[PE-nnnn]` text printed to logcat (see [Logging and troubleshooting](#logging-and-troubleshooting)); compare on `errorCode`, not the text. Each error is delivered once per app launch, and a listener registered late first receives the errors already reported. When a Firebase mismatch is detected at sync time, the SDK also skips the subscriber-add call so a permanently-undeliverable subscriber is not created on the server. Pass `null` to clear a previously-registered listener.
 
 ### Handling Notification Taps
 
@@ -371,6 +372,78 @@ PushEngage.setIAMInsetsProvider(message -> {
 ### Notification Permission Actions
 
 In-App Message actions that request notification permission (Android 13+/API 33+) are fully self-contained: the SDK receives the permission result itself and automatically subscribes the user on grant. No `onRequestPermissionsResult` forwarding or other host-app code is required.
+
+---
+
+## Logging and troubleshooting
+
+All SDK output goes to logcat under the `PushEngage` tag. You do not need to turn anything on:
+
+- **Debuggable builds** log at `DEBUG`: initialization, sync, subscription, one line per HTTP request and response, and a setup checklist when the launch's first sync or registration result is known.
+- **Release builds** log at `WARN`: only problems you need to act on. A correctly configured release app prints nothing.
+
+Change the level before `build()`:
+
+**Kotlin:**
+
+```kotlin
+import com.pushengage.pushengage.logging.PELogLevel
+
+PushEngage.setLogLevel(PELogLevel.VERBOSE) // adds HTTP headers and bodies (redacted)
+PushEngage.setLogLevel(PELogLevel.NONE)    // silences the SDK entirely
+```
+
+**Java:**
+
+```java
+import com.pushengage.pushengage.logging.PELogLevel;
+
+PushEngage.setLogLevel(PELogLevel.VERBOSE); // adds HTTP headers and bodies (redacted)
+PushEngage.setLogLevel(PELogLevel.NONE);    // silences the SDK entirely
+```
+
+`enableLogging(true)` still works and means `DEBUG`, but is deprecated. `enableLogging(false)` now restores the build default rather than silencing the SDK; use `PELogLevel.NONE` for that.
+
+**Full logs on any build, without a rebuild** (useful on a release build or a customer's device), as long as the app does not call `setLogLevel` itself:
+
+```bash
+adb shell setprop log.tag.PushEngage VERBOSE   # then restart the app
+adb logcat -s PushEngage
+adb shell setprop log.tag.PushEngage ""        # back to the default
+```
+
+**Integration errors** print with a code, the fix, and a link to that code's entry in the error-code reference, for example with an App ID the server does not know:
+
+```
+E PushEngage: [PE-2001] App ID "0f3a9c2e-1b7d-4e8a-9c5f-2d6b8e1a4c70" was not found on PushEngage (HTTP 404).
+E PushEngage:     Fix: Check the App ID matches Dashboard → Site Settings → Installation. Not retried until the next app launch.
+E PushEngage:     Docs: https://www.pushengage.com/api/mobile-sdk/android/error-codes#PE-2001
+```
+
+Each error prints once per app launch, and again on every launch until it is fixed. The first digit of the code tells you where to look:
+
+| Codes | Area |
+|-------|------|
+| 1xxx | App ID and setup: missing, placeholder or malformed App ID, API called before `build()` |
+| 2xxx | The PushEngage server rejected the site or subscriber: unknown App ID, inactive site, rejected registration or sync, or the server could not be reached after retries |
+| 3xxx | Device state: notification permission, notifications turned off, Google Play services, another `FirebaseMessagingService` receiving your push messages |
+| 5xxx | Firebase configuration: `google-services.json` does not match the Sender ID or service account on your PushEngage dashboard, or Firebase rejected it |
+
+The configuration errors among them also reach `setFcmConfigErrorListener` (see above); device and network states such as no connectivity, notification permission not granted or notifications turned off are logged only. FCM tokens, subscriber hashes, profile IDs, emails and phone numbers written with `+` are masked in every line at every level, and the standard personal fields (`phone`, `dob`, `first_name`, `last_name`, `gender` and common spellings) are masked by name. Other attribute values print as sent at VERBOSE, so use VERBOSE only while debugging and don't forward VERBOSE lines from a log handler to a remote service.
+
+**Your own logger.** `setLogHandler` sends every SDK line, after level filtering and masking, to Timber, Crashlytics or any logger you use instead of logcat; pass `null` to go back to logcat:
+
+```kotlin
+PushEngage.setLogHandler { level, tag, message, throwable ->
+    when (level) {
+        PELogLevel.ERROR -> Timber.tag(tag).e(throwable, message)
+        PELogLevel.WARN -> Timber.tag(tag).w(throwable, message)
+        else -> Timber.tag(tag).d(throwable, message)
+    }
+}
+```
+
+**Contacting support?** Run `adb shell setprop log.tag.PushEngage VERBOSE`, restart the app, reproduce the problem and attach the `PushEngage` logcat lines. Tokens and hashes are already masked in them.
 
 ---
 

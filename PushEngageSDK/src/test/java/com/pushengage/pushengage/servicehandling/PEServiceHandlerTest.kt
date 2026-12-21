@@ -124,8 +124,62 @@ class PEServiceHandlerTest {
         assertEquals(false, completionDefaultValue)
         val channelCaptor = argumentCaptor<ChannelEntity>()
         verify(daoInterface, times(1)).insert(channelCaptor.capture())
-        assertEquals("22", channelCaptor.firstValue.channelId)
+        // Keyed by the requested channel id, not the server-returned 22: storing under the
+        // server id meant getChannel(ci) stayed null and every push re-fetched the channel.
+        assertEquals("channel_abc", channelCaptor.firstValue.channelId)
         assertEquals("Cart Updates", channelCaptor.firstValue.channelName)
+    }
+
+    /**
+     * C5: a 2xx channel response missing channel_id used to build a row with a null
+     * @NonNull primary key and crash on insert. Keying by the requested channel id means
+     * it now stores safely under that id instead.
+     */
+    @Test
+    fun getChannelInfo_missingChannelId_storesUnderRequestedId_noCrash() {
+        val channelResponse = ChannelResponseModel(
+            errorCode = 0L,
+            data = ChannelResponseModel.Data(
+                channelId = null,
+                channelName = "Promos",
+                options = ChannelResponseModel.Options(importance = "IMPORTANCE_HIGH")
+            )
+        )
+        Mockito.`when`(backendCdnClient.getChannelInfo("site_key_test", "channel_abc"))
+            .thenReturn(ImmediateCall(response = Response.success(channelResponse)))
+
+        var completionDefaultValue: Boolean? = null
+        handler.getChannelInfo(
+            channelId = "channel_abc",
+            notificationManager = mock(NotificationManager::class.java),
+            notificationBuilder = NotificationCompat.Builder(context, PEConstants.DEFAULT_CHANNEL_ID),
+            payload = FCMPayloadModel(notificationId = 1),
+            completion = { isDefault -> completionDefaultValue = isDefault }
+        )
+
+        assertEquals(false, completionDefaultValue)
+        val channelCaptor = argumentCaptor<ChannelEntity>()
+        verify(daoInterface, times(1)).insert(channelCaptor.capture())
+        assertEquals("channel_abc", channelCaptor.firstValue.channelId)
+    }
+
+    /** C5: a 2xx response with no body at all (e.g. HTTP 204) must not crash. */
+    @Test
+    fun getChannelInfo_emptyBody_fallsBackToDefault_withoutInsert() {
+        Mockito.`when`(backendCdnClient.getChannelInfo("site_key_test", "channel_abc"))
+            .thenReturn(ImmediateCall(response = Response.success<ChannelResponseModel>(null)))
+
+        var completionDefaultValue: Boolean? = null
+        handler.getChannelInfo(
+            channelId = "channel_abc",
+            notificationManager = mock(NotificationManager::class.java),
+            notificationBuilder = NotificationCompat.Builder(context, PEConstants.DEFAULT_CHANNEL_ID),
+            payload = FCMPayloadModel(notificationId = 1),
+            completion = { isDefault -> completionDefaultValue = isDefault }
+        )
+
+        assertEquals(true, completionDefaultValue)
+        verify(daoInterface, never()).insert(Mockito.any(ChannelEntity::class.java))
     }
 
     @Test

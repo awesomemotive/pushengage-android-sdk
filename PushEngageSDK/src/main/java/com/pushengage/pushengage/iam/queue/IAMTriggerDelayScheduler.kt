@@ -3,8 +3,9 @@ package com.pushengage.pushengage.iam.queue
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import com.pushengage.pushengage.helper.PELogger
 import com.pushengage.pushengage.iam.model.IAMMessage
+import com.pushengage.pushengage.logging.PELog
+import com.pushengage.pushengage.logging.PESubsystem
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -67,10 +68,12 @@ internal class IAMTriggerDelayScheduler @JvmOverloads constructor(
         }
 
         if (alreadyWaiting) {
-            PELogger.debug("IAM delay: message $messageId already waiting — ignoring re-schedule")
+            PELog.v(PESubsystem.IAM) { "IAM delay: message $messageId already waiting — ignoring re-schedule" }
         } else {
-            PELogger.debug("IAM delay: message $messageId scheduled in ${delayMillis}ms" +
-                    if (paused) " (paused — will start on resume)" else "")
+            PELog.d(PESubsystem.IAM) {
+                "IAM delay: message $messageId scheduled in ${delayMillis}ms" +
+                    if (paused) " (paused — will start on resume)" else ""
+            }
         }
     }
 
@@ -87,7 +90,7 @@ internal class IAMTriggerDelayScheduler @JvmOverloads constructor(
                 entry.remainingMillis = (entry.remainingMillis - served).coerceAtLeast(0L)
             }
             if (pending.isNotEmpty()) {
-                PELogger.debug("IAM delay: paused ${pending.size} pending countdown(s)")
+                PELog.v(PESubsystem.IAM) { "IAM delay: paused ${pending.size} pending countdown(s)" }
             }
         }
     }
@@ -99,7 +102,7 @@ internal class IAMTriggerDelayScheduler @JvmOverloads constructor(
             paused = false
             pending.keys.toList().forEach { startLocked(it) }
             if (pending.isNotEmpty()) {
-                PELogger.debug("IAM delay: resumed ${pending.size} pending countdown(s)")
+                PELog.v(PESubsystem.IAM) { "IAM delay: resumed ${pending.size} pending countdown(s)" }
             }
         }
     }
@@ -131,7 +134,7 @@ internal class IAMTriggerDelayScheduler @JvmOverloads constructor(
      */
     private fun release(messageId: String) {
         lock.withLock { pending.remove(messageId) } ?: return
-        PELogger.debug("IAM delay: message $messageId delay elapsed — releasing to queue")
+        PELog.v(PESubsystem.IAM) { "IAM delay: message $messageId delay elapsed — releasing to queue" }
         onDue(messageId)
     }
 }

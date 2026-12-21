@@ -4,7 +4,6 @@ import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import com.google.gson.Gson
 import com.pushengage.pushengage.helper.PEConstants
-import com.pushengage.pushengage.helper.PELogger
 import com.pushengage.pushengage.helper.PEPrefs
 import com.pushengage.pushengage.Database.PERoomDatabase
 import com.pushengage.pushengage.iam.model.IAMActionType
@@ -12,6 +11,7 @@ import com.pushengage.pushengage.iam.model.IAMAnalyticsEvent
 import com.pushengage.pushengage.iam.model.IAMDisplayRecord
 import com.pushengage.pushengage.iam.model.IAMMessage
 import com.pushengage.pushengage.iam.model.IAMPosition
+import com.pushengage.pushengage.logging.PELog
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
@@ -44,7 +44,7 @@ class IAMNetworkServiceImplTest {
 
     @Before
     fun setUp() {
-        PELogger.enableLogging(false)
+        PELog.resetForTest()
         context = ApplicationProvider.getApplicationContext()
         context.getSharedPreferences("PushEngage", Context.MODE_PRIVATE).edit().clear().commit()
         server = MockWebServer()
@@ -59,6 +59,7 @@ class IAMNetworkServiceImplTest {
     @After
     fun tearDown() {
         server.shutdown()
+        PELog.resetForTest()
     }
 
     // ---- syncCampaigns: ACTIVE ----
@@ -100,6 +101,35 @@ class IAMNetworkServiceImplTest {
         val result = syncBlocking(storedVersion = "")
 
         assertEquals(IAMCampaignSyncResult.Status.ACTIVE, result.status)
+        assertEquals(1, result.campaigns.size)
+        assertEquals(server.url("/").toString(), result.campaignsHost)
+        assertEquals(server.url("/").toString(), result.analyticsHost)
+    }
+
+    @Test
+    fun syncCampaigns_baseHostWithQueryAfterPath_isStillUsed() {
+        // PR review finding: "<base>?x" lost its trailing slash to the query and the sync
+        // failed with an IllegalArgumentException; the server-supplied host must be used.
+        prefs.iamBaseUrl = server.url("/").toString().removeSuffix("/") + "/iam?x"
+        server.enqueue(MockResponse().setResponseCode(200).setBody(metadataJsonNoApi("v3", "active")))
+        server.enqueue(MockResponse().setResponseCode(200).setBody(campaignsJson("v3")))
+
+        val result = syncBlocking(storedVersion = "")
+
+        assertEquals(IAMCampaignSyncResult.Status.ACTIVE, result.status)
+        assertTrue(server.takeRequest(2, TimeUnit.SECONDS)!!.path!!.startsWith("/iam/"))
+    }
+
+    @Test
+    fun syncCampaigns_unusableAdvertisedCampaignsHost_fallsBackToBaseHost() {
+        // A metadata-advertised host Retrofit cannot use is treated like a missing one.
+        val body = """{"error_code":0,"data":{"version":"v4","site_id":5276,"iam_status":"active",
+            "api":{"backend_cdn":"ftp://nope/","iam_analytics":"not a url"}}}"""
+        server.enqueue(MockResponse().setResponseCode(200).setBody(body))
+        server.enqueue(MockResponse().setResponseCode(200).setBody(campaignsJson("v4")))
+
+        val result = syncBlocking(storedVersion = "")
+
         assertEquals(1, result.campaigns.size)
         assertEquals(server.url("/").toString(), result.campaignsHost)
         assertEquals(server.url("/").toString(), result.analyticsHost)
@@ -489,6 +519,8 @@ class IAMNetworkServiceImplTest {
     """.trimIndent()
 
     // The campaigns endpoint returns the campaign array directly in `data`.
+    // "Android" with a capital A: the contract (§3) matches platform exactly and case-sensitively,
+    // so a fixture with "android" would describe a campaign that never targets this SDK.
     private fun campaignsJson(@Suppress("UNUSED_PARAMETER") version: String): String = """
         {
           "error_code": 0,
@@ -503,7 +535,7 @@ class IAMNetworkServiceImplTest {
               "startDate": "2025-07-01T00:00:00Z",
               "endDate": null,
               "trigger": { "type": "custom", "event": "promo", "parameters": {} },
-              "audience": [ { "field": "platform", "op": "in", "value": ["android"] } ],
+              "audience": [ { "field": "platform", "op": "in", "value": ["Android"] } ],
               "frequency": { "type": "capped", "count": 3, "interval": 0 },
               "actions": {
                 "cta": { "type": "open_url", "label": "See more", "parameters": { "url": "https://pushengage.com" } }

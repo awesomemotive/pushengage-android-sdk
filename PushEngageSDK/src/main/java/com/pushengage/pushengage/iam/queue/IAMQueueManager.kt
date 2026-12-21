@@ -1,7 +1,8 @@
 package com.pushengage.pushengage.iam.queue
 
 import com.pushengage.pushengage.iam.model.IAMMessage
-import com.pushengage.pushengage.helper.PELogger
+import com.pushengage.pushengage.logging.PELog
+import com.pushengage.pushengage.logging.PESubsystem
 import java.util.Comparator
 import java.util.PriorityQueue
 import java.util.concurrent.locks.ReentrantLock
@@ -50,7 +51,7 @@ internal class IAMQueueManager {
         queueLock.withLock {
             if (!messageListeners.contains(listener)) {
                 messageListeners.add(listener)
-                PELogger.debug("Added message listener, total listeners: ${messageListeners.size}")
+                PELog.v(PESubsystem.IAM) { "Added message listener, total listeners: ${messageListeners.size}" }
                 
                 // Immediately notify of current message if there is one
                 if (currentMessage != null) {
@@ -67,7 +68,7 @@ internal class IAMQueueManager {
     fun removeMessageListener(listener: IAMMessageListener) {
         queueLock.withLock {
             messageListeners.remove(listener)
-            PELogger.debug("Removed message listener, remaining listeners: ${messageListeners.size}")
+            PELog.v(PESubsystem.IAM) { "Removed message listener, remaining listeners: ${messageListeners.size}" }
         }
     }
     
@@ -78,17 +79,19 @@ internal class IAMQueueManager {
     private fun notifyListeners(message: IAMMessage?) {
         // Make a copy of the listeners to avoid concurrent modification
         val listeners = queueLock.withLock { 
-            PELogger.debug("Notifying ${messageListeners.size} listeners about message: ${message?.id ?: "null"}")
+            PELog.v(PESubsystem.IAM) { "Notifying ${messageListeners.size} listeners about message: ${message?.id ?: "null"}" }
             messageListeners.toList() 
         }
         
         // Notify each listener outside the lock
         for (listener in listeners) {
             try {
-                PELogger.debug("Notifying listener ${listener.javaClass.simpleName} about message: ${message?.id ?: "null"}")
+                PELog.v(PESubsystem.IAM) { "Notifying listener ${listener.javaClass.simpleName} about message: ${message?.id ?: "null"}" }
                 listener.onMessageAvailable(message)
             } catch (e: Exception) {
-                PELogger.error("Error notifying listener: ${e.message}", e)
+                PELog.wOnce(PESubsystem.IAM, "iam-queue-listener", e) {
+                    "An in-app message could not be handed to the display; it was not shown"
+                }
             }
         }
     }
@@ -104,16 +107,16 @@ internal class IAMQueueManager {
         // Checking currentMessage prevents re-queuing a campaign that is being
         // displayed, which would otherwise show back-to-back duplicates.
         if (currentMessage?.id == message.id) {
-            PELogger.debug("Message ${message.id} is currently displayed, skipping")
+            PELog.v(PESubsystem.IAM) { "Message ${message.id} is currently displayed, skipping" }
             return false
         }
         if (messageQueue.any { it.id == message.id }) {
-            PELogger.debug("Message ${message.id} already in queue, skipping")
+            PELog.v(PESubsystem.IAM) { "Message ${message.id} already in queue, skipping" }
             return false
         }
 
         messageQueue.add(message)
-        PELogger.debug("Added message ${message.id} to queue, queue size now: ${messageQueue.size}")
+        PELog.v(PESubsystem.IAM) { "Added message ${message.id} to queue, queue size now: ${messageQueue.size}" }
         return true
     }
 
@@ -168,25 +171,25 @@ internal class IAMQueueManager {
         queueLock.withLock {
             // If paused or already displaying a message, do nothing
             if (isPaused) {
-                PELogger.debug("Queue is paused, not processing messages")
+                PELog.v(PESubsystem.IAM) { "Queue is paused, not processing messages" }
                 return null
             }
             
             if (currentMessage != null) {
-                PELogger.debug("Already displaying a message (${currentMessage?.id}), not processing more messages")
+                PELog.v(PESubsystem.IAM) { "Already displaying a message (${currentMessage?.id}), not processing more messages" }
                 return null
             }
             
             // Get the next message
             val nextMessage = messageQueue.poll()
             if (nextMessage != null) {
-                PELogger.debug("Processing next message: ${nextMessage.id}, position: ${nextMessage.position}, notifying ${messageListeners.size} listeners")
+                PELog.v(PESubsystem.IAM) { "Processing next message: ${nextMessage.id}, position: ${nextMessage.position}, notifying ${messageListeners.size} listeners" }
                 currentMessage = nextMessage
                 
                 // Notify listeners about the new message
                 notifyListeners(nextMessage)
             } else {
-                PELogger.debug("No messages in queue to process")
+                PELog.v(PESubsystem.IAM) { "No messages in queue to process" }
             }
             
             return nextMessage
@@ -199,7 +202,7 @@ internal class IAMQueueManager {
      */
     fun pause() {
         queueLock.withLock {
-            PELogger.debug("Queue paused")
+            PELog.v(PESubsystem.IAM) { "Queue paused" }
             isPaused = true
         }
     }
@@ -210,7 +213,7 @@ internal class IAMQueueManager {
      */
     fun resume() {
         queueLock.withLock {
-            PELogger.debug("Queue resumed")
+            PELog.v(PESubsystem.IAM) { "Queue resumed" }
             isPaused = false
             
             // If no message is being displayed, process the queue
@@ -226,7 +229,7 @@ internal class IAMQueueManager {
     fun markCurrentMessageComplete() {
         queueLock.withLock {
             val hadCurrentMessage = currentMessage != null
-            PELogger.debug("Marking current message complete: ${currentMessage?.id}")
+            PELog.v(PESubsystem.IAM) { "Marking current message complete: ${currentMessage?.id}" }
             currentMessage = null
 
             // Only broadcast the "no message" event when an actual message was
@@ -248,7 +251,7 @@ internal class IAMQueueManager {
      */
     fun clearQueue() {
         queueLock.withLock {
-            PELogger.debug("Clearing queue, ${messageQueue.size} messages removed")
+            PELog.d(PESubsystem.IAM) { "Clearing queue, ${messageQueue.size} messages removed" }
             messageQueue.clear()
         }
     }
@@ -273,10 +276,10 @@ internal class IAMQueueManager {
             val message = messageQueue.find { it.id == messageId }
             return if (message != null) {
                 messageQueue.remove(message)
-                PELogger.debug("Removed message $messageId from queue")
+                PELog.v(PESubsystem.IAM) { "Removed message $messageId from queue" }
                 true
             } else {
-                PELogger.debug("Message $messageId not found in queue")
+                PELog.v(PESubsystem.IAM) { "Message $messageId not found in queue" }
                 false
             }
         }

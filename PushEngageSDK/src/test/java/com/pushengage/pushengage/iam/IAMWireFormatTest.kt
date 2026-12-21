@@ -26,6 +26,8 @@ class IAMWireFormatTest {
     // 2025-07-01T00:00:00Z
     private val julyFirst2025UtcMillis = 1751328000000L
 
+    // "Android" with a capital A: the contract (§3) matches platform exactly and case-sensitively,
+    // so a fixture with "android" would describe a campaign that never targets this SDK.
     private val contractCampaignJson = """
         {
           "id": "c9f1a2b3-4d5e-6f70-8123-abcdef012345",
@@ -37,7 +39,7 @@ class IAMWireFormatTest {
           "startDate": "2025-07-01T00:00:00Z",
           "endDate": null,
           "trigger": { "type": "custom", "event": "permission_prompt", "parameters": { "type": "permission" } },
-          "audience": [ { "field": "platform", "op": "in", "value": ["android"] } ],
+          "audience": [ { "field": "platform", "op": "in", "value": ["Android"] } ],
           "frequency": { "type": "capped", "count": 3, "interval": 86400 },
           "actions": {
             "enable_notifications": { "type": "request_notification_permission", "label": "Enable", "parameters": {} },

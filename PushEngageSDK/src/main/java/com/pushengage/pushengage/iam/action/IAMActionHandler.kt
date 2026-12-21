@@ -6,13 +6,15 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import com.pushengage.pushengage.Callbacks.PushEngagePermissionCallback
-import com.pushengage.pushengage.helper.PELogger
 import com.pushengage.pushengage.permissionhandling.PEPermissionFragment
 import com.pushengage.pushengage.permissionhandling.PEPermissionHelperActivity
 import com.pushengage.pushengage.iam.model.IAMAction
 import com.pushengage.pushengage.iam.model.IAMActionType
 import com.pushengage.pushengage.iam.network.IAMJson
 import com.pushengage.pushengage.iam.util.IAMScalarString
+import com.pushengage.pushengage.logging.PELog
+import com.pushengage.pushengage.logging.PERedactor
+import com.pushengage.pushengage.logging.PESubsystem
 import org.json.JSONObject
 
 /**
@@ -34,7 +36,7 @@ internal class IAMActionHandler(private val activity: Activity) {
      * Sets a callback for permission results
      */
     fun setPermissionResultCallback(callback: IAMPermissionResultCallback) {
-        PELogger.debug("IAMActionHandler: Setting permission result callback")
+        PELog.v(PESubsystem.IAM) { "IAMActionHandler: Setting permission result callback" }
         permissionResultCallback = callback
     }
 
@@ -57,38 +59,44 @@ internal class IAMActionHandler(private val activity: Activity) {
         try {
             val parameters = action.parameters
             if (parameters == null || !parameters.containsKey("url")) {
-                PELogger.error("URL action missing url parameter")
+                PELog.wOnceInDebug(PESubsystem.IAM, "iam-action-url-invalid", null) {
+                    "An in-app message link button has no URL; the tap did nothing"
+                }
                 return false
             }
 
             val urlObj = parameters["url"]
-            PELogger.debug("URL parameter found: $urlObj (${urlObj?.javaClass?.name})")
+            PELog.v(PESubsystem.IAM) { "URL parameter found: $urlObj (${urlObj?.javaClass?.name})" }
             
             // Extract the URL string regardless of type (handles both String and JSONObject)
             val url = urlObj?.toString() ?: ""
             if (url.isEmpty()) {
-                PELogger.error("Empty URL provided")
+                PELog.wOnceInDebug(PESubsystem.IAM, "iam-action-url-invalid", null) {
+                    "An in-app message link button has an empty URL; the tap did nothing"
+                }
                 return false
             }
             
-            PELogger.debug("Attempting to open URL: $url")
+            PELog.v(PESubsystem.IAM) { "Attempting to open URL: $url" }
 
             // Validate URL
             val uri = Uri.parse(url)
             if (uri.scheme == null) {
                 // If no scheme is provided, default to https
-                PELogger.debug("No scheme in URL, defaulting to https")
+                PELog.v(PESubsystem.IAM) { "No scheme in URL, defaulting to https" }
                 val updatedUrl = "https://$url"
                 return openUrlWithIntent(updatedUrl, actionId)
             } else if (!uri.scheme.equals("http", true) && !uri.scheme.equals("https", true)) {
-                PELogger.error("Invalid URL scheme: ${uri.scheme}")
+                PELog.wOnceInDebug(PESubsystem.IAM, "iam-action-url-invalid", null) {
+                    "An in-app message link uses the unsupported scheme '${uri.scheme}' (only http and https open); the tap did nothing"
+                }
                 return false
             }
 
             // Open the validated URL
             return openUrlWithIntent(url, actionId)
         } catch (e: Exception) {
-            PELogger.error("Error handling URL action", e)
+            PELog.wOnce(PESubsystem.IAM, "iam-action-url-open", e) { "An in-app message link could not be opened" }
             return false
         }
     }
@@ -104,21 +112,32 @@ internal class IAMActionHandler(private val activity: Activity) {
         // Attempting the launch and catching ActivityNotFoundException is both
         // accurate and the documented approach.
         return try {
-            val uri = Uri.parse(url)
-            PELogger.debug("Opening URL with Intent: $url")
+            // normalizeScheme(): Android matches intent-filter schemes case-sensitively, so a
+            // campaign link written "HTTPS://…" (accepted by the case-insensitive check above)
+            // reached no browser at all. Same fix as the push click path.
+            val uri = Uri.parse(url).normalizeScheme()
+            // Query, fragment and userinfo are dropped: links can carry tokens there (full URL at VERBOSE above).
+            PELog.d(PESubsystem.IAM) { "Opening in-app message link: ${PERedactor.urlForLog(url, hostOnly = false)}" }
 
             // FLAG_ACTIVITY_NEW_TASK is required: the message may already be
             // dismissed, or the host may hand us a non-Activity context.
+            // CATEGORY_BROWSABLE: the URL is campaign-authored, so it may only resolve to
+            // apps that opted in to handling web link-outs, not to any activity that happens
+            // to match the URI.
             val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             activity.startActivity(intent)
             true
         } catch (e: ActivityNotFoundException) {
-            PELogger.error("No activity found to handle URL: $url", e)
+            // A device state (no browser installed or enabled), not something the host can fix.
+            PELog.d(PESubsystem.IAM, e) {
+                "An in-app message link could not be opened: no app on this device handles ${PERedactor.urlForLog(url, hostOnly = false)}"
+            }
             false
         } catch (e: Exception) {
-            PELogger.error("Error opening URL with intent", e)
+            PELog.wOnce(PESubsystem.IAM, "iam-action-url-open", e) { "An in-app message link could not be opened" }
             false
         }
     }
@@ -127,7 +146,7 @@ internal class IAMActionHandler(private val activity: Activity) {
      * Handles notification permission requests
      */
     private fun handleNotificationPermissionAction(actionId: String): Boolean {
-        PELogger.debug("IAMActionHandler: handleNotificationPermissionAction called with actionId=$actionId")
+        PELog.v(PESubsystem.IAM) { "IAMActionHandler: handleNotificationPermissionAction called with actionId=$actionId" }
         return try {
             if (Build.VERSION.SDK_INT >= 33) { // Android 13 (TIRAMISU) is API level 33
                 val permissionState = androidx.core.content.ContextCompat.checkSelfPermission(
@@ -137,7 +156,7 @@ internal class IAMActionHandler(private val activity: Activity) {
 
                 if (permissionState == android.content.pm.PackageManager.PERMISSION_GRANTED) {
                     // Permission is already granted
-                    PELogger.debug("IAMActionHandler: Notification permission already granted")
+                    PELog.d(PESubsystem.IAM) { "IAMActionHandler: Notification permission already granted" }
                     return true
                 }
 
@@ -149,9 +168,9 @@ internal class IAMActionHandler(private val activity: Activity) {
                 // onRequestPermissionsResult, which silently went nowhere unless
                 // the app remembered to forward it to the SDK.
                 val relay = PushEngagePermissionCallback { granted, _ ->
-                    PELogger.debug(
+                    PELog.d(PESubsystem.IAM) {
                         "IAMActionHandler: Notification permission ${if (granted) "granted" else "denied"}"
-                    )
+                    }
                     permissionResultCallback?.onPermissionResult(
                         NOTIFICATION_PERMISSION_REQUEST_CODE, granted
                     )
@@ -164,11 +183,13 @@ internal class IAMActionHandler(private val activity: Activity) {
                 return true
             } else {
                 // For older versions, no runtime permission needed
-                PELogger.debug("IAMActionHandler: Runtime notification permission not required for this Android version")
+                PELog.d(PESubsystem.IAM) { "IAMActionHandler: Runtime notification permission not required for this Android version" }
                 return true
             }
         } catch (e: Exception) {
-            PELogger.error("IAMActionHandler: Error handling notification permission action", e)
+            PELog.wOnce(PESubsystem.IAM, "iam-action-permission", e) {
+                "An in-app message permission button could not request the notification permission"
+            }
             false
         }
     }
@@ -179,7 +200,11 @@ internal class IAMActionHandler(private val activity: Activity) {
     private fun handleCustomAction(actionId: String, action: IAMAction): Boolean {
         val handler = customActionHandler
         if (handler == null) {
-            PELogger.error("No custom action handler set")
+            PELog.wOnce(PESubsystem.IAM, "iam-custom-action-handler-missing", null) {
+                "An in-app message button with a custom action was tapped (\"$actionId\"), but no handler " +
+                    "is set, so the tap did nothing. Fix: call PushEngage.setIAMCustomActionHandler(...) " +
+                    "at startup, e.g. in Application.onCreate."
+            }
             return false
         }
 
@@ -192,11 +217,14 @@ internal class IAMActionHandler(private val activity: Activity) {
             handler.onCustomAction(actionId, parameters)
             return true
         } catch (e: Exception) {
-            PELogger.error("Error handling custom action", e)
+            PELog.w(PESubsystem.IAM, e) {
+                "Your IAMCustomActionHandler.onCustomAction threw for action \"$actionId\"; the SDK caught it"
+            }
             return false
         }
     }
 
+    /** For log lines: no query string or fragment (they can carry tokens), at most 200 chars. */
     companion object {
         /**
          * Request code for notification permission
@@ -215,12 +243,25 @@ internal class IAMActionHandler(private val activity: Activity) {
                 val action = IAMJson.gson.fromJson(actionJson.toString(), IAMAction::class.java)
                 @Suppress("SENSELESS_COMPARISON")
                 if (action == null || action.type == null) {
-                    PELogger.error("Action JSON has missing or unknown type: $actionJson")
+                    // Never the raw action JSON at WARN: it is campaign content (URLs, custom data).
+                    if (!actionJson.isNull("type") && actionJson.optString("type").isNotBlank()) {
+                        // A type added by a newer backend (forward compatibility), not a fault.
+                        PELog.d(PESubsystem.IAM) {
+                            "An in-app message button has an action type this SDK does not know " +
+                                "('${actionJson.optString("type").take(50)}'); the tap does nothing"
+                        }
+                    } else {
+                        PELog.wOnceInDebug(PESubsystem.IAM, "iam-action-type", null) {
+                            "An in-app message button has no action type; the tap did nothing"
+                        }
+                    }
                     return null
                 }
                 action
             } catch (e: Exception) {
-                PELogger.error("Error parsing action JSON", e)
+                PELog.wOnceInDebug(PESubsystem.IAM, "iam-action-parse", e) {
+                    "An in-app message button action could not be read; the tap did nothing"
+                }
                 null
             }
         }

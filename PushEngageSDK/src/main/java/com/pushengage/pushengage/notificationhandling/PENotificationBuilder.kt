@@ -5,13 +5,13 @@ import android.content.Context
 import android.content.Intent
 import android.content.res.Resources
 import android.graphics.Color
-import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationCompat.Builder
 import com.google.gson.Gson
 import com.pushengage.pushengage.R
 import com.pushengage.pushengage.helper.PEConstants
-import com.pushengage.pushengage.helper.PELogger
+import com.pushengage.pushengage.logging.PELog
+import com.pushengage.pushengage.logging.PESubsystem
 import com.pushengage.pushengage.helper.PEPrefs
 import com.pushengage.pushengage.model.PENotificationPriority
 import com.pushengage.pushengage.model.payload.FCMPayloadModel
@@ -151,7 +151,7 @@ internal class PENotificationBuilder(private val context: Context,
                     notificationBuilder.addAction(iconResourceId, actionButton.label, actionButtonsPendingIntent)
                 }
             } catch (e: JSONException) {
-                PELogger.error("Create notification action buttons", e)
+                PELog.wOnce(PESubsystem.NOTIFICATION, "action-buttons", e) { "The push payload's action buttons are malformed; the remaining buttons are skipped" }
             }
         }
     }
@@ -210,7 +210,7 @@ internal class PENotificationBuilder(private val context: Context,
             val resources: Resources = context.applicationContext.resources
             resources.getIdentifier(iconName, "drawable", context.applicationContext.packageName)
         } catch (e: Exception) {
-            PELogger.error("Retrieve action button icon", e)
+            PELog.d(PESubsystem.NOTIFICATION, e) { "Retrieve action button icon failed; using no icon" }
             return 0
         }
     }
@@ -257,13 +257,22 @@ internal class PENotificationBuilder(private val context: Context,
     }
 
     /**
-     * Set notification accent color
+     * Set notification accent color. The API accepts 3- and 6-character hex colours
+     * ("F00", "FF0000"); Color.parseColor understands only #RRGGBB and #AARRGGBB, so a
+     * 3-digit value is expanded first. A value that still does not parse keeps the default
+     * colour: its IllegalArgumentException used to drop the whole notification (QA #60).
      * @param payload FCM payload
      * @param notificationBuilder Object of NotificationCompat.Builder
      */
     private fun setAccentColor(payload: FCMPayloadModel, notificationBuilder: Builder) {
-        if (!payload.accentColor.isNullOrEmpty()) {
-            notificationBuilder.color = Color.parseColor("#" + payload.accentColor)
+        val accent = payload.accentColor
+        if (accent.isNullOrEmpty()) return
+        var hex = accent.trim().removePrefix("#")
+        if (hex.length == 3) hex = hex.map { "$it$it" }.joinToString("")
+        try {
+            notificationBuilder.color = Color.parseColor("#$hex")
+        } catch (e: IllegalArgumentException) {
+            PELog.d(PESubsystem.NOTIFICATION) { "Push accent colour '$accent' is not a colour; using the default" }
         }
     }
 
@@ -290,13 +299,10 @@ internal class PENotificationBuilder(private val context: Context,
      * @param notificationBuilder Object of NotificationCompat.Builder
      */
     private fun setGroupKey(payload: FCMPayloadModel, notificationBuilder: Builder) {
-        try {
-            val groupKey = payload.groupKey
-            if (!groupKey.isNullOrEmpty()) {
-                notificationBuilder.setGroup(groupKey)
-            }
-        } catch (e: Exception) {
-            PELogger.error("Set notification group key", e)
+        // NotificationCompat.Builder.setGroup only stores the key, so nothing here can throw.
+        val groupKey = payload.groupKey
+        if (!groupKey.isNullOrEmpty()) {
+            notificationBuilder.setGroup(groupKey)
         }
     }
 

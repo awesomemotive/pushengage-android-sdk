@@ -4,7 +4,8 @@ import android.content.Context
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.VelocityTracker
-import com.pushengage.pushengage.helper.PELogger
+import com.pushengage.pushengage.logging.PELog
+import com.pushengage.pushengage.logging.PESubsystem
 import com.pushengage.pushengage.iam.model.IAMPosition
 
 /**
@@ -62,7 +63,7 @@ internal class IAMGestureHandler(
 
                     // Detect horizontal fling
                     if (Math.abs(deltaX) > Math.abs(deltaY) && Math.abs(velocityX) > 1000) {
-                        PELogger.debug("Horizontal fling detected - dismissing")
+                        PELog.v(PESubsystem.IAM) { "Horizontal fling detected - dismissing" }
                         dismissListener?.invoke()
                         return true
                     }
@@ -71,7 +72,7 @@ internal class IAMGestureHandler(
                     if (Math.abs(deltaY) > 150 && Math.abs(velocityY) > 1000) {
                         // For CENTER messages, allow both up and down fling
                         if (position == IAMPosition.CENTER) {
-                            PELogger.debug("Vertical fling detected for modal - dismissing")
+                            PELog.v(PESubsystem.IAM) { "Vertical fling detected for modal - dismissing" }
                             dismissListener?.invoke()
                             return true
                         }

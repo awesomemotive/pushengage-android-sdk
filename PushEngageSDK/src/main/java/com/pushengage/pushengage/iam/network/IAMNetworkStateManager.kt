@@ -9,7 +9,8 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Build
-import com.pushengage.pushengage.helper.PELogger
+import com.pushengage.pushengage.logging.PELog
+import com.pushengage.pushengage.logging.PESubsystem
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
@@ -111,7 +112,7 @@ internal class IAMNetworkStateManager private constructor(context: Context) {
     private fun handleConnectivityChange(isConnected: Boolean) {
         if (this._isConnected != isConnected) {
             this._isConnected = isConnected
-            PELogger.debug("Network connectivity changed: ${if (isConnected) "CONNECTED" else "DISCONNECTED"}")
+            PELog.v(PESubsystem.IAM) { "Network connectivity changed: ${if (isConnected) "CONNECTED" else "DISCONNECTED"}" }
             
             // Notify observers
             observers.forEach { observer ->

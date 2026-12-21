@@ -6,7 +6,6 @@ import android.content.Context;
 import android.content.Intent;
 import android.os.IBinder;
 import android.telephony.TelephonyManager;
-import android.util.Log;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -18,9 +17,11 @@ import com.pushengage.pushengage.Database.PERoomDatabase;
 import com.pushengage.pushengage.PushEngage;
 import com.pushengage.pushengage.RestClient.RestClient;
 import com.pushengage.pushengage.helper.PEConstants;
-import com.pushengage.pushengage.helper.PELogger;
+import com.pushengage.pushengage.helper.PEHttpError;
 import com.pushengage.pushengage.helper.PEPrefs;
 import com.pushengage.pushengage.helper.PEUtilities;
+import com.pushengage.pushengage.logging.PELog;
+import com.pushengage.pushengage.logging.PESubsystem;
 import com.pushengage.pushengage.model.request.ErrorLogRequest;
 import com.pushengage.pushengage.model.response.NetworkResponse;
 
@@ -50,13 +51,20 @@ public class NotificationService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        // The system may re-deliver a start with a null intent (e.g. a process restart);
+        // dereferencing it here crashed the host. Nothing to do without the click extras.
+        if (intent == null) {
+            return START_NOT_STICKY;
+        }
         String tag = intent.getStringExtra(PEConstants.TAG_EXTRA);
         prefs = new PEPrefs(this);
         String action = intent.getStringExtra(PEConstants.ACTION_EXTRA);
         int id = intent.getIntExtra(PEConstants.ID_EXTRA, -1);
 
         NotificationManager notificationManager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-        notificationManager.cancel(id);
+        if (notificationManager != null) {
+            notificationManager.cancel(id);
+        }
 
         notificationCLick(this, prefs.getHash(), action, tag, false);
 
@@ -66,6 +74,9 @@ public class NotificationService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        // Runs in its own process (":RegisterReceiverService"), often cold on a notification
+        // click, where build() never ran: read the debuggable flag before the first log line.
+        PELog.init(getApplicationContext());
     }
 
     @Override
@@ -87,9 +98,9 @@ public class NotificationService extends Service {
         }
         // A click cannot be attributed without its notification tag and the analytics API
         // rejects the request, so there is nothing useful to send or queue. Report it through
-        // the SDK's error log so dropped clicks stay measurable (PELogger is off by default).
+        // the SDK's error log so dropped clicks stay measurable.
         if (tag == null || tag.isEmpty()) {
-            PELogger.debug("Notification click not tracked: missing tag");
+            PELog.d(PESubsystem.NOTIFICATION, "Notification click not tracked: missing tag");
             reportClickTrackingFailure(context, "", "missing tag");
             stopSelf();
             return;
@@ -134,7 +145,16 @@ public class NotificationService extends Service {
                             errorLogRequest.setName(PEConstants.CLICK_COUNT_TRACKING_FAILED);
                             errorLogRequest.setData(data);
                             PEUtilities.addLogs(context, TAG, errorLogRequest);
-                            stopSelf();
+                            // QA #61: a 5xx, a transient 4xx (429, 408, ...) or an error page
+                            // from a captive portal or WAF may succeed later, so queue the click
+                            // for NetworkChangeReceiver to replay instead of dropping it. A 4xx
+                            // from the API itself rejects this request for good: replaying it
+                            // would only fail again, so that click is logged and dropped.
+                            if (PEHttpError.isConfigurationError(response)) {
+                                stopSelf();
+                            } else {
+                                queueClickForReplay(context, safeDeviceHash, tag, safeAction);
+                            }
                         }
                     }
                 }
@@ -156,40 +176,53 @@ public class NotificationService extends Service {
                         errorLogRequest.setName(PEConstants.CLICK_COUNT_TRACKING_FAILED);
                         errorLogRequest.setData(data);
                         PEUtilities.addLogs(context, TAG, errorLogRequest);
-                        stopSelf();
+                        // QA #61: the network looked connected but the request failed (DNS
+                        // failure, captive portal, timeout). Queue the click so the replay sends
+                        // it once connectivity changes, instead of losing it. Only the final
+                        // attempt queues, so a click is never both delivered and queued.
+                        queueClickForReplay(context, safeDeviceHash, tag, safeAction);
                     }
                 }
             });
         } else {
-            peRoomDatabase = PERoomDatabase.getDatabase(context);
-            daoInterface = peRoomDatabase.daoInterface();
-            String device = "";
-            TelephonyManager manager = (TelephonyManager) context.getSystemService(Context.TELEPHONY_SERVICE);
-            if (Objects.requireNonNull(manager).getPhoneType() == TelephonyManager.PHONE_TYPE_NONE) {
-                device = PEConstants.TABLET;
-            } else {
-                device = PEConstants.MOBILE;
-            }
-            ClickRequestEntity clickRequestEntity = new ClickRequestEntity(safeDeviceHash, tag, safeAction, PEConstants.ANDROID, device, PushEngage.getSdkVersion(), PEUtilities.getTimeZone());
-            Runnable runnable = new Runnable() {
-                public void run() {
-                    try {
-                        daoInterface.insertClickRequest(clickRequestEntity);
-                    } catch (Exception e) {
-                        // Click analytics must never take the host app's process down.
-                        PELogger.error("Queue notification click", e);
-                        reportClickTrackingFailure(context, tag, "queue failed: " + e.getMessage());
-                    } finally {
-                        // Stop only once the row is written. This service is the sole component
-                        // in its process, so stopping earlier leaves an empty process that can be
-                        // reclaimed mid-write, losing the click.
-                        stopSelf();
-                    }
-                }
-            };
-            Thread thread = new Thread(runnable);
-            thread.start();
+            queueClickForReplay(context, safeDeviceHash, tag, safeAction);
         }
+    }
+
+    /**
+     * Saves the click in Room for NetworkChangeReceiver to send when connectivity changes, and
+     * stops the service once the row is written. Used when the device looks offline at the tap
+     * and when the online attempt and its retry both failed in a way that may succeed later.
+     */
+    private void queueClickForReplay(Context context, String safeDeviceHash, String tag, String safeAction) {
+        peRoomDatabase = PERoomDatabase.getDatabase(context);
+        daoInterface = peRoomDatabase.daoInterface();
+        String device = "";
+        TelephonyManager manager = (TelephonyManager) context.getSystemService(Context.TELEPHONY_SERVICE);
+        if (Objects.requireNonNull(manager).getPhoneType() == TelephonyManager.PHONE_TYPE_NONE) {
+            device = PEConstants.TABLET;
+        } else {
+            device = PEConstants.MOBILE;
+        }
+        ClickRequestEntity clickRequestEntity = new ClickRequestEntity(safeDeviceHash, tag, safeAction, PEConstants.ANDROID, device, PushEngage.getSdkVersion(), PEUtilities.getTimeZone());
+        Runnable runnable = new Runnable() {
+            public void run() {
+                try {
+                    daoInterface.insertClickRequest(clickRequestEntity);
+                } catch (Exception e) {
+                    // Click analytics must never take the host app's process down.
+                    PELog.d(PESubsystem.NOTIFICATION, "Queue notification click failed; the click is not tracked", e);
+                    reportClickTrackingFailure(context, tag, "queue failed: " + e.getMessage());
+                } finally {
+                    // Stop only once the row is written. This service is the sole component
+                    // in its process, so stopping earlier leaves an empty process that can be
+                    // reclaimed mid-write, losing the click.
+                    stopSelf();
+                }
+            }
+        };
+        Thread thread = new Thread(runnable);
+        thread.start();
     }
 
     /**
@@ -205,7 +238,7 @@ public class NotificationService extends Service {
             errorLogRequest.setData(data);
             PEUtilities.addLogs(context, TAG, errorLogRequest);
         } catch (Exception e) {
-            PELogger.error("Report click tracking failure", e);
+            PELog.d(PESubsystem.NOTIFICATION, "Could not report the click-tracking failure to the SDK error log", e);
         }
     }
 
